@@ -6,7 +6,11 @@ extends "res://regional_atlas/atlas.gd"
 ##   - ground collision is loaded wherever the player and every car are, and where a fast car
 ##     will be a second from now,
 ##   - the atlas's own map controls are off (its keys would clash with the game's);
-##     N switches day / night and K cycles the weather.
+##     N switches day / night and K cycles the weather,
+##   - footsteps (scripts/footsteps.gd) ask it what the ground is made of: surface_of(), water_depth(),
+##     ground_weather().
+
+const GROUND_SURFACES := "res://assets/ground_surfaces.res"   # tools/bake_ground.gd
 
 var game_camera: Camera3D
 var followed: Array[Node3D] = []   # bodies that need ground under them (the player, every car)
@@ -14,6 +18,8 @@ var anchors: Array[Vector3] = []   # fixed places that keep their ground (the sp
 var lead: Node3D                   # what the view and the weather centre on: the player, or the car they drive
 var weather_pick := -1             # -1 = automatic weather
 var _sync := 0.0
+var _ground_faces := {}            # collision tile -> one surface number per face
+var _ground_names: Array = []      # surface number -> name
 
 
 func play(cam: Camera3D) -> void:
@@ -124,6 +130,29 @@ func ground_at(x: float, z: float) -> Vector3:
 	var top := Vector3(x, surface_height(Vector2(x, z)) + 120.0, z)
 	var hit := get_world_3d().direct_space_state.intersect_ray(PhysicsRayQueryParameters3D.create(top, top - Vector3(0, 400, 0)))
 	return hit.position if hit else Vector3.INF
+
+
+func surface_of(collider: Object, face: int) -> String:
+	## what a ground tile is made of at the face a ray hit ("asphalt", "grass", ...); "" for anything that
+	## is not a ground tile (a rock, a tree, a prop) or when the table has not been baked
+	if face < 0 or collider == null or collider.get_parent() != geometry:
+		return ""
+	if _ground_names.is_empty():
+		if not ResourceLoader.exists(GROUND_SURFACES):
+			return ""
+		var table: Resource = load(GROUND_SURFACES)
+		_ground_names = table.get_meta("surfaces")
+		_ground_faces = table.get_meta("faces")
+	for key: String in geometry.bodies:
+		if geometry.bodies[key] == collider:
+			var faces: PackedByteArray = _ground_faces.get(key, PackedByteArray())
+			return _ground_names[faces[face]] if face < faces.size() else ""
+	return ""
+
+
+func ground_weather() -> Vector2:
+	## how wet (x) and how deep in settled snow (y) the ground is, 0..1
+	return Vector2(climate.wet, climate.snow)
 
 
 func water_depth(p: Vector3) -> float:

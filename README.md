@@ -87,6 +87,40 @@ the rebuilt clips into `assets/character_*.glb` without touching anything else:
     Blender -b source/character_male.blend -P tools/relax_stance.py -- save export=/tmp/clips_male.glb
     python3 tools/splice_clips.py /tmp/clips_male.glb assets/character_male.glb --check Sprint_Loop
 
+## Footsteps
+
+Each time one of the player's feet comes down it makes a sound, chosen by what it lands on (`scripts/footsteps.gd`).
+The steps come from the feet themselves, not from timings per clip: a foot that has lifted and come back down to the
+ground plays a step as it stops, so walking, running, crouching, the aiming walk and any change of speed stay in time.
+A landing from a jump or a fall plays both feet at once, louder and deeper the harder it was. Running is louder,
+crouching quieter; in a car, lying down, crawling or diving there are no steps.
+
+| Ground | Where | Sound |
+|---|---|---|
+| asphalt | every road | duller tick, grit, a soft scuff |
+| concrete | pavements, quays, platforms; rocks and anything unknown | sharp heel tick, short thud |
+| wood | footbridges, docks, the crate stack | knock and the hollow ring of deck boards |
+| metal | metal plates and rails, car roofs | clank and a long ring |
+| grass | lawns, verges, parks, open country | soft thud, blades brushing and snapping |
+| dirt / gravel / sand | bare ground, footpaths, beaches | dull thud and crumbs / crunch / dry slide |
+| water | ankle-deep water | splash, spray, bubbles; shin-deep or more: a heavy slosh |
+| snow | everything outdoors once snow has settled (K: weather) | squeaky crunch |
+
+After rain the hard surfaces (asphalt, concrete, wood, metal) get a thin splash on top that grows with how wet they are.
+
+What the ground is made of comes from the atlas: its drawn tiles carry a colour, roughness, metalness and finish on
+every vertex, its collision tiles carry nothing. `tools/bake_ground.gd` matches every collision face to the drawn floor
+over it once and writes the surface of each face to `assets/ground_surfaces.res`; in play a ray under the foot names
+the face it hit, and the table answers (`surface_of` in `scripts/city_atlas.gd`). Checked against the drawn ground at
+400 random points in the city it agrees at 397. Bake it again after the atlas data changes (about ten minutes):
+
+    godot --headless --path . -s tools/bake_ground.gd
+
+The sounds (`assets/sounds/steps/<ground>_<1..4>.wav`, four takes each) are synthesized by
+`tools/make_step_sounds.py` (`python3 tools/make_step_sounds.py`): a heel strike and the ball of the foot 80 ms later,
+each ground answering in its own way. Every step picks a take it did not just play, at a slightly different pitch
+and level.
+
 ## Car
 
 - Getting in: walk to the door, `Car_Door_Open`, `Car_Enter` (right leg in, duck, sit, left leg in), `Car_Door_Close` (pull shut). Getting out plays the same clips backwards.
@@ -119,6 +153,14 @@ Recoil: each shot snaps the gun back into the shoulder (the pistol into the wris
 spring that settles with a small bounce, and the hands follow it. The camera climb eases in over a few frames, grows over a
 long burst and wanders to one side; once the trigger is let go, most of it settles back. Pulling the mouse down during a
 burst counts against the settling. The bullet's streak flies at 450 m/s.
+Each gun has its own shot (`assets/sounds/guns/*.wav`, synthesized by `tools/make_gun_sounds.py`: crack, thump,
+street tail, echoes and the gun's mechanism; the sniper's bolt is worked after each shot), played from the muzzle with
+a slightly different pitch each time. An empty gun clicks (`dry.wav`) and reloads by itself. Each reload has its own
+sound (`<gun>_reload.wav`), as long as the reload and in step with the magazine: release and slide out, a rustle from the
+pouch, the new one slides in and clicks home, then the slide snaps forward (pistol), the charging handle is pulled and let
+go (SMG, rifle) or the bolt is worked (sniper); switching guns cuts it off. The muzzle flash (`scripts/muzzle_flash.gd`) is two crossed glowing cards for the
+flame and a star facing forward, white-hot in the middle and orange at the edges, turned and stretched differently each
+shot and gone in about three frames, with a flicker of warm light and a thin puff of smoke left in the air.
 Long guns sit with the butt in the right shoulder (placed from the body's own `upperarm_r` joint, so they fit any body),
 in a bladed stance, pointing where the camera looks. Both arms reach for the gun by IK (`TwoBoneIK3D`) and
 `scripts/gun_hands.gd` then turns the hands to the gun and closes the fingers: right hand round the grip with the trigger

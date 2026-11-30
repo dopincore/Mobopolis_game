@@ -15,6 +15,9 @@ extends RefCounted
 ## back    how far the gun jumps back in the hand (m)   rise  how far its muzzle flips up (radians)
 ## fov     camera lens while aiming
 ## reach   how far a bullet goes (m)                    scope  a scope view when fully aimed
+## flash   size of the muzzle flash (scripts/muzzle_flash.gd)
+## sound   the shot (tools/make_gun_sounds.py)           loud  its volume (dB)
+## reload_sound  the reload, as long as `reload` (magazine out, in, the action worked)
 ## Long guns only (they sit in the shoulder and point where the camera looks; both hands reach for
 ## them by IK, scripts/gun_hands.gd closes the hands):
 ## pocket  where the butt sits, from the right shoulder joint (x = to the left, y = up, z = along the aim)
@@ -22,15 +25,19 @@ extends RefCounted
 ## left    how the left hand holds: "mag" (round the magazine) or "under" (under the fore-end)
 const LIST := [
 	{ "name": "Pistol", "scene": "res://assets/pistol.glb", "size": 1.12, "auto": false, "rate": 7.0, "power": 1.0,
-		"mag": 12, "reload": 1.3, "spread": 0.006, "kick": 0.028, "back": 0.022, "rise": 0.2, "fov": 30.0, "reach": 60.0, "flash": 1.0 },
+		"mag": 12, "reload": 1.3, "spread": 0.006, "kick": 0.028, "back": 0.022, "rise": 0.2, "fov": 30.0, "reach": 60.0, "flash": 1.0,
+		"sound": "res://assets/sounds/guns/pistol.wav", "reload_sound": "res://assets/sounds/guns/pistol_reload.wav", "loud": -3.0 },
 	{ "name": "SMG", "scene": "res://assets/weapons/smg.glb", "size": 1.0, "auto": true, "rate": 15.0, "power": 0.6,
-		"mag": 30, "reload": 1.6, "spread": 0.022, "kick": 0.006, "back": 0.016, "rise": 0.05, "fov": 30.0, "reach": 45.0, "flash": 1.3,
+		"mag": 30, "reload": 1.6, "spread": 0.022, "kick": 0.006, "back": 0.016, "rise": 0.05, "fov": 30.0, "reach": 45.0, "flash": 1.1,
+		"sound": "res://assets/sounds/guns/smg.wav", "reload_sound": "res://assets/sounds/guns/smg_reload.wav", "loud": -5.0,
 		"pocket": Vector3(0.03, -0.03, 0.08), "turn": -0.5, "left": "mag" },
 	{ "name": "Rifle", "scene": "res://assets/weapons/rifle.glb", "size": 1.0, "auto": true, "rate": 11.0, "power": 1.1,
-		"mag": 30, "reload": 2.0, "spread": 0.01, "kick": 0.01, "back": 0.022, "rise": 0.06, "fov": 24.0, "reach": 90.0, "flash": 1.6,
+		"mag": 30, "reload": 2.0, "spread": 0.01, "kick": 0.01, "back": 0.022, "rise": 0.06, "fov": 24.0, "reach": 90.0, "flash": 1.4,
+		"sound": "res://assets/sounds/guns/rifle.wav", "reload_sound": "res://assets/sounds/guns/rifle_reload.wav", "loud": -2.0,
 		"pocket": Vector3(0.03, -0.03, 0.08), "turn": -0.65, "left": "under" },
 	{ "name": "Sniper", "scene": "res://assets/weapons/sniper.glb", "size": 1.0, "auto": false, "rate": 1.2, "power": 3.5,
-		"mag": 5, "reload": 2.4, "spread": 0.0, "kick": 0.06, "back": 0.045, "rise": 0.12, "fov": 7.0, "reach": 250.0, "flash": 2.0,
+		"mag": 5, "reload": 2.4, "spread": 0.0, "kick": 0.06, "back": 0.045, "rise": 0.12, "fov": 7.0, "reach": 250.0, "flash": 1.8,
+		"sound": "res://assets/sounds/guns/sniper.wav", "reload_sound": "res://assets/sounds/guns/sniper_reload.wav", "loud": 0.0,
 		"scope": true, "pocket": Vector3(0.03, -0.03, 0.08), "turn": -0.65, "left": "under" },
 ]
 const GunHands := preload("res://scripts/gun_hands.gd")

@@ -17,6 +17,12 @@ extends VehicleBody3D
 ##             hard knock nearby shatters it into shards that fall and bounce; an explosion takes them all.
 ##   Fuel    : the tank sits under the boot floor behind the rear axle (filler cap on the left rear
 ##             wing). A bullet in the tank sets it alight and the car blows up a moment later.
+##   Sound   : (tools/make_car_sounds.py) the starter when someone takes the wheel, the engine pitched to
+##             its revs through a 5-speed automatic (it changes up early when cruising, late when pushed,
+##             with a clunk and a dip in the revs), tyres screaming when they slide, the pads squealing as
+##             the car pulls up, the handbrake ratchet, and each door opening and slamming. Crashes
+##             sound where they land (a knock below ~32 km/h, crumpling metal above), and so do
+##             windows starring or shattering, tyres bursting, and the tank exploding.
 
 @export var model_name := "sedan"
 @export var paint := Color(0.75, 0.08, 0.07)
@@ -26,6 +32,21 @@ const TOP_SPEED := 62.5               # m/s = 222 km/h
 const MAX_STEER := 0.55
 const DEBRIS := ["debris-plate-small-a", "debris-plate-small-b", "debris-bolt", "debris-nut"]
 const PANELS := ["Body", "Hood", "Trunk", "DoorFL", "DoorFR", "DoorRL", "DoorRR", "DoorL", "DoorR", "BumperFront", "BumperBack", "BumperRear"]
+# sound: name -> [volume (dB), unit size (how far it carries, m)]
+const SOUNDS := {
+	"engine_low": [-4.0, 6.0], "engine_high": [-6.0, 7.0], "skid": [-4.0, 10.0], "brake": [-16.0, 4.0],
+	"start": [-4.0, 5.0], "shift": [-12.0, 2.0], "handbrake": [-10.0, 2.0], "door_open": [-8.0, 3.0], "door_close": [-1.0, 6.0],
+	"crash_light": [-3.0, 8.0], "crash_heavy": [0.0, 14.0], "glass": [-5.0, 6.0], "glass_crack": [-10.0, 4.0], "tyre_burst": [-2.0, 10.0],
+	"explosion": [4.0, 30.0],
+}
+const AT_POINT := ["crash_light", "crash_heavy", "glass", "glass_crack", "tyre_burst", "explosion"]   # played where they happen
+const HEAVY_CRASH := 9.0              # m/s closing speed (~32 km/h) above which a knock becomes a crash
+const LOW_RPM := 1020.0               # the revs each engine loop was made at (tools/make_car_sounds.py)
+const HIGH_RPM := 3600.0
+const IDLE_RPM := 850.0
+const RED_RPM := 6400.0
+const GEAR_TOP := [13.0, 24.0, 36.0, 49.0, 63.0]   # m/s at the redline in each gear
+const AI_QUIET := -6.0                # traffic cars sit back in the mix (dB)
 const LOOSE_PARTS := ["Hood", "Trunk", "BumperFront", "BumperBack", "BumperRear", "DoorFR", "DoorRL", "DoorRR", "DoorR"]
 
 var driver: Node3D
@@ -82,6 +103,19 @@ var ai_brake := 0.0                 # 0..1, a smooth brake that never locks the 
 var occupant: Node3D                # the bystander at the wheel of a traffic car
 signal evicted
 var sliding := false                # any tyre skidding right now (for the HUD and tests)
+var gear := 1                       # 0 reverse, 1..5 (for the speedo)
+var rpm := IDLE_RPM
+var engine_on := false
+var _start_wait := 0.0              # the starter is still turning
+var _since_shift := 0.0
+var _cut := 0.0                     # the throttle lifts for a moment while it changes up
+var _load := 0.0                    # how hard the engine is working, 0..1
+var _engine_amt := 0.0
+var _skid_amt := 0.0
+var _squeal_amt := 0.0
+var _was_handbrake := false
+var _snd := {}                      # name -> AudioStreamPlayer3D
+var _snd_next := {}                 # name -> earliest _clock it may sound again (an explosion breaks everything at once)
 
 
 func _ready() -> void:
@@ -89,7 +123,7 @@ func _ready() -> void:
 	_home = global_transform
 	mass = 950.0
 	center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
-	center_of_mass = Vector3(0, 0.12, 0)        # low, so it corners without rolling over
+	center_of_mass = Vector3(0, -0.05, 0)       # low, so it corners hard without rolling over
 	angular_damp = 0.4
 	contact_monitor = true
 	max_contacts_reported = 8
@@ -154,7 +188,7 @@ func _ready() -> void:
 		w.wheel_roll_influence = 0.0
 		w.use_as_steering = String(n.name).begins_with("WheelF")
 		w.use_as_traction = true
-		w.wheel_friction_slip = 3.4 if w.use_as_steering else 3.0
+		w.wheel_friction_slip = 3.4                   # the rear holds as well as the front: it does not step out by itself
 		w.position = n.position + Vector3(0, 0.06, 0)      # must be set before it joins the car
 		add_child(w)
 		var side := 1.0 if n.position.x > 0.0 else -1.0
@@ -273,6 +307,146 @@ func _ready() -> void:
 	_tank_fire.position = Vector3(lo.x + size.x * 0.5, 0.5, tank_z - 0.1)
 	smoke = _particles(Color(0.25, 0.25, 0.27, 0.7), 1.6, 1.8)
 	fire = _particles(Color(1.0, 0.5, 0.1, 0.9), 0.6, 2.6)
+	_setup_sound(Vector3(lo.x + size.x * 0.5, 0.7, lo.z + size.z * 0.82))
+
+
+func _setup_sound(engine_at: Vector3) -> void:
+	## one player per sound: the engine and starter under the bonnet, the tyres and brakes at the
+	## wheels' height, the gearbox and handbrake in the middle, a pair of door sounds at each front door
+	for sname in SOUNDS:
+		var at := engine_at if sname in ["engine_low", "engine_high", "start"] else Vector3(0, 0.5, 0)
+		if sname.begins_with("door") or sname in AT_POINT:
+			continue
+		_snd[sname] = _sound_player(sname, at)
+	for side in doors:
+		var at: Vector3 = visual.transform * (_hinge[side] as Vector3) + Vector3(0.0, 0.0, -0.5)
+		_snd["door_open%d" % side] = _sound_player("door_open", at)
+		_snd["door_close%d" % side] = _sound_player("door_close", at)
+
+
+func _sound_player(sname: String, at: Vector3) -> AudioStreamPlayer3D:
+	var p := AudioStreamPlayer3D.new()
+	p.stream = load("res://assets/sounds/car/%s.wav" % sname)
+	p.unit_size = SOUNDS[sname][1] as float
+	p.max_distance = maxf(140.0, p.unit_size * 12.0)     # an explosion carries across the block
+	p.position = at
+	add_child(p)
+	return p
+
+
+func _play(key: String, sname := "") -> void:
+	## a one-shot, a touch different each time
+	var p: AudioStreamPlayer3D = _snd.get(key)
+	if p == null:
+		return
+	p.volume_db = SOUNDS[sname if sname != "" else key][0] as float
+	p.pitch_scale = randf_range(0.95, 1.05)
+	p.play()
+
+
+func _sound_at(sname: String, at: Vector3, extra_db := 0.0) -> void:
+	## a one-shot at the world point `at`, on its own player that frees itself when done; the same
+	## sound twice within a moment plays once
+	if not is_inside_tree() or _clock < (_snd_next.get(sname, -1.0) as float):
+		return
+	_snd_next[sname] = _clock + 0.08
+	var p := _sound_player(sname, to_local(at))
+	p.volume_db = (SOUNDS[sname][0] as float) + extra_db
+	p.pitch_scale = randf_range(0.92, 1.08)
+	p.finished.connect(p.queue_free)
+	p.play()
+
+
+func _loop(sname: String, amount: float, pitch: float, extra_db := 0.0) -> void:
+	## a looping sound at `amount` (0..1, silent and stopped at 0) and `pitch`
+	var p: AudioStreamPlayer3D = _snd[sname]
+	if amount < 0.004:
+		if p.playing:
+			p.stop()
+		return
+	p.volume_db = linear_to_db(amount) + (SOUNDS[sname][0] as float) + extra_db
+	p.pitch_scale = maxf(pitch, 0.05)
+	if not p.playing:
+		p.play(randf() * p.stream.get_length())      # cars nearby are not in step with each other
+
+
+func _sounds(delta: float, throttle: float, fwd_speed: float, handbrake: bool) -> void:
+	## Engine, gearbox, tyres and brakes, from what the car did this frame.
+	var speed := linear_velocity.length()
+	var want_on := (driver != null or ai) and not exploded and health > 0.0 and not sunk
+	if want_on and not engine_on:
+		engine_on = true
+		rpm = IDLE_RPM
+		gear = 1
+		if not ai:                                   # someone just took the wheel and turned the key
+			_play("start")
+			_start_wait = 0.75
+	elif not want_on:
+		engine_on = false
+		_start_wait = 0.0
+	_start_wait = maxf(_start_wait - delta, 0.0)
+	# the gearbox: a 5-speed automatic; changes up early when cruising, late when the foot is down
+	var v := absf(fwd_speed)
+	_since_shift += delta
+	_cut = maxf(_cut - delta, 0.0)
+	if engine_on:
+		if fwd_speed < -0.5 and throttle < 0.0:
+			gear = 0
+		elif gear == 0 and fwd_speed > -0.3:
+			gear = 1
+		elif gear > 0:
+			var push := clampf((throttle - 0.3) / 0.4, 0.0, 1.0)
+			var up_at := lerpf(0.55, 0.92, push) if throttle > 0.0 else 0.9
+			if _since_shift < 0.25:
+				pass                                 # one change at a time (changing down keeps up with hard braking)
+			elif gear < GEAR_TOP.size() and v > (GEAR_TOP[gear - 1] as float) * up_at and _since_shift > 0.6:
+				gear += 1
+				_since_shift = 0.0
+				_cut = 0.18
+				_play("shift")
+			elif gear > 1 and v < (GEAR_TOP[gear - 2] as float) * lerpf(0.32, 0.5, push):
+				gear -= 1
+				_since_shift = 0.0
+				_play("shift")
+	# the revs follow the road speed in the current gear; pulling away, the clutch lets them run ahead
+	var target := IDLE_RPM
+	if gear == 0:
+		target = IDLE_RPM + v / 9.0 * 3800.0
+	else:
+		target = v / (GEAR_TOP[gear - 1] as float) * RED_RPM
+		if gear == 1 and throttle > 0.0:
+			target = maxf(target, IDLE_RPM + throttle * 2400.0)
+	if handbrake and throttle > 0.0:
+		target = maxf(target, 4500.0 * throttle)     # revving against the handbrake
+	if sliding and throttle > 0.0:
+		target += 700.0                              # wheelspin
+	if _cut > 0.0:
+		target *= 0.82
+	if _start_wait > 0.0:
+		target = IDLE_RPM
+	target = clampf(target, IDLE_RPM, RED_RPM + 200.0)
+	rpm = lerpf(rpm, target, minf(1.0, delta * (9.0 if target > rpm else 6.0)))
+	var pulling := throttle > 0.0 or gear == 0
+	_load = lerpf(_load, absf(throttle) if (pulling and _cut <= 0.0) else 0.0, minf(1.0, delta * 8.0))
+	_engine_amt = move_toward(_engine_amt, 1.0 if (engine_on and _start_wait <= 0.0) else 0.0, delta * (3.0 if engine_on else 1.4))
+	var quiet := AI_QUIET if ai else 0.0
+	var rough := 1.0 + (0.05 * sin(_clock * 31.0) if health < 40.0 else 0.0)     # a hurt engine stumbles
+	var x := smoothstep(1900.0, 3600.0, rpm)
+	_loop("engine_low", _engine_amt * (1.0 - x) * (0.6 + 0.4 * _load), rpm / LOW_RPM * rough, quiet)
+	_loop("engine_high", _engine_amt * x * (0.55 + 0.45 * _load), rpm / HIGH_RPM * rough, quiet)
+	# tyres: a scream while they slide
+	var skid_want := clampf(speed / 14.0, 0.35, 1.0) if (sliding and speed > 4.0) else 0.0
+	_skid_amt = move_toward(_skid_amt, skid_want, delta * (8.0 if skid_want > _skid_amt else 4.0))
+	_loop("skid", _skid_amt, 0.85 + clampf(speed / 40.0, 0.0, 0.3), quiet)
+	# brakes: the pads squeal as the car comes to a stop
+	var squeal_want := 0.0
+	if brake >= 20.0 and (driver != null or ai) and not sliding and speed > 0.4:
+		squeal_want = clampf((8.0 - speed) / 4.0, 0.0, 1.0)
+	_squeal_amt = move_toward(_squeal_amt, squeal_want, delta * (6.0 if squeal_want > _squeal_amt else 3.0))
+	_loop("brake", _squeal_amt, 0.95 + speed / 40.0, quiet - (2.0 if ai else 0.0))
+	if handbrake and not _was_handbrake and driver != null:
+		_play("handbrake")
+	_was_handbrake = handbrake
 
 
 func _fit_seat() -> void:
@@ -371,7 +545,7 @@ func _physics_process(delta: float) -> void:
 	var soft := 0.0
 	for wd in wheels:
 		if wd.pressure > wd.target:
-			wd.pressure = maxf(wd.pressure - delta / (0.12 if wd.burst else 3.0), wd.target)
+			wd.pressure = maxf(wd.pressure - delta / (0.12 if wd.burst else 10.0), wd.target)   # a bullet hole: flat in 10 s
 			_set_tyre(wd)
 		var loss: float = 1.0 - wd.pressure
 		soft += loss
@@ -404,14 +578,14 @@ func _physics_process(delta: float) -> void:
 	var want_front := 1.0
 	var want_rear := 1.0
 	if hard_brake and speed > 10.0:                  # wheels lock: long slide, the tail goes light
-		want_front = 0.68
-		want_rear = 0.42
+		want_front = 0.9
+		want_rear = 0.78
 	if handbrake and speed > 3.0:                    # rear wheels locked: the back steps out
 		want_rear = 0.26
 	if absf(turn) > 0.5 and speed > 15.0 and throttle <= 0.0:
 		want_rear *= 0.8                             # lifting off mid-corner unloads the rear
-	if side_slip > 2.5 and speed > 6.0:
-		want_rear *= 0.78                            # already sideways: sliding rubber grips less
+	if side_slip > 3.5 and speed > 6.0:
+		want_rear *= 0.88                            # already sideways: sliding rubber grips less
 	_grip_front = move_toward(_grip_front, want_front, (4.0 if want_front < _grip_front else 1.6) * delta)
 	_grip_rear = move_toward(_grip_rear, want_rear, (5.0 if want_rear < _grip_rear else 1.4) * delta)
 	sliding = false
@@ -435,8 +609,11 @@ func _physics_process(delta: float) -> void:
 		# marks, smoke, sparks
 		var ground := w.global_position - up * w.wheel_radius
 		var at_wheel := linear_velocity + angular_velocity.cross(w.global_position - global_position)
-		var skid: bool = touching and speed > 3.5 and p > 0.5 and (absf(at_wheel.dot(global_transform.basis.x)) > 2.8
-			or (hard_brake and speed > 7.0) or (handbrake and not wd.front) or w.get_skidinfo() < 0.35)
+		# a real slide: the tyre going sideways, braking hard from above 80 km/h, or the handbrake.
+		# (a wheel lifting light in a corner reads low skidinfo too, but it is not sliding)
+		var lat_slip := absf(at_wheel.dot(global_transform.basis.x))
+		var skid: bool = touching and speed > 3.5 and p > 0.5 and (lat_slip > 4.0
+			or (hard_brake and speed > 22.0) or (handbrake and not wd.front) or (w.get_skidinfo() < 0.2 and lat_slip > 2.0))
 		var scrape: bool = touching and p < 0.15 and speed > 1.0
 		sliding = sliding or skid
 		(wd.smoke as CPUParticles3D).global_position = ground
@@ -467,6 +644,7 @@ func _physics_process(delta: float) -> void:
 	visual.rotation.x = _pitch
 	if _tail != null and not exploded:
 		_tail.emission_energy_multiplier = 4.0 if ((brake > 10.0 or handbrake) and (driver != null or ai)) else 1.0
+	_sounds(delta, throttle, fwd_speed, handbrake)
 
 
 func _spark_emitter() -> CPUParticles3D:
@@ -579,6 +757,11 @@ func _pass_through(other: Node) -> void:
 func _impact(at: Vector3, into_dir: Vector3, strength: float) -> void:
 	## A hit at world point `at`, travelling along `into_dir`, at `strength` m/s.
 	health = maxf(health - strength * 2.2, 0.0)
+	# 0) the sound: a knock for a bump, metal folding for a real crash, louder the harder it hit
+	if strength > HEAVY_CRASH:
+		_sound_at("crash_heavy", at, linear_to_db(clampf(strength / 20.0, 0.45, 1.0)))
+	else:
+		_sound_at("crash_light", at, linear_to_db(clampf(strength / HEAVY_CRASH, 0.25, 1.0)))
 	# 1) dent: push the nearby vertices of every panel inwards
 	var radius := 0.75
 	var depth := clampf(strength * 0.03, 0.04, 0.3)
@@ -605,9 +788,9 @@ func _impact(at: Vector3, into_dir: Vector3, strength: float) -> void:
 	# 2) small bits fly off, and on a hard hit the nearest loose panel comes away whole
 	for i in clampi(int(strength * 0.4), 1, 4):
 		_throw(DEBRIS[randi() % DEBRIS.size()], at, into_dir)
-	if strength > 8.0:                                   # a hard knock right at a wheel bursts the tyre
+	if strength > 14.0:                                  # a hard knock (~50 km/h) right at a wheel bursts the tyre
 		for i in wheels.size():
-			if (wheels[i].w as Node3D).global_position.distance_to(at) < 0.95:
+			if (wheels[i].w as Node3D).global_position.distance_to(at) < 0.7:
 				burst_tyre(i)
 				break
 	for gi in glass.size():                              # glass near the blow stars or shatters
@@ -697,7 +880,7 @@ func _set_tyre(wd: Dictionary) -> void:
 
 
 func puncture_tyre(i: int) -> void:
-	## a hole: the air leaks out over a few seconds
+	## a hole: the air leaks out over about ten seconds
 	if wheels[i].target > 0.0:
 		wheels[i].target = 0.0
 		_puff((wheels[i].w as Node3D).global_position, Color(0.8, 0.8, 0.8, 0.5), 8, 0.25)
@@ -711,6 +894,7 @@ func burst_tyre(i: int) -> void:
 	wd.burst = true
 	wd.target = 0.0
 	var at: Vector3 = (wd.w as Node3D).global_position
+	_sound_at("tyre_burst", at)
 	_puff(at, Color(0.15, 0.15, 0.16, 0.8), 22, 0.5)
 	for k in 4:
 		var b := RigidBody3D.new()
@@ -800,6 +984,7 @@ func explode() -> void:
 	_fuse = -1.0
 	health = 0.0
 	var centre := tank.global_position
+	_sound_at("explosion", centre)
 	# anyone in the car or near it is thrown
 	var player := get_tree().get_first_node_in_group("player")
 	if player != null and (driver == player or player.global_position.distance_to(centre) < 8.0):
@@ -1024,6 +1209,7 @@ func break_glass(i: int, at: Vector3, dir: Vector3, level := 1, pieces := 12) ->
 		quad.rotate_object_local(Vector3.FORWARD, randf() * TAU)
 		pane.decals.append(quad)
 		_puff(at, Color(0.85, 0.95, 1.0, 0.8), 8, 0.05)
+		_sound_at("glass_crack", at)
 		return
 	# gone: the pane bursts into shards that fall, bounce and lie about for a while
 	pane.state = 2
@@ -1070,6 +1256,7 @@ func break_glass(i: int, at: Vector3, dir: Vector3, level := 1, pieces := 12) ->
 		if is_instance_valid(old):
 			old.queue_free()
 	_puff(_pane_centre(pane), Color(0.85, 0.95, 1.0, 0.85), 16, 0.06)
+	_sound_at("glass", _pane_centre(pane))
 
 
 func _cracks() -> ImageTexture:
@@ -1133,11 +1320,13 @@ func set_door(open: bool, side := 1) -> void:
 	var rest: float = _door_rest[side]
 	var tw := create_tween()
 	if open:
+		_play("door_open%d" % side, "door_open")
 		tw.tween_property(d, "rotation:y", rest + deg_to_rad(-6.0 * side), 0.1)
 		tw.tween_property(d, "rotation:y", rest + deg_to_rad(-68.0 * side), 0.5).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	else:
 		tw.tween_property(d, "rotation:y", rest, 0.36).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 		tw.tween_callback(func() -> void:
+			_play("door_close%d" % side, "door_close")
 			if linear_velocity.length() < 1.0:
 				apply_torque_impulse(global_transform.basis.z * -60.0 * side))
 

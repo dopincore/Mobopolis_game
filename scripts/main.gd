@@ -79,6 +79,7 @@ func _build_island() -> void:
 	_mesh(sea, Color(0.2, 0.5, 0.7), Vector3(0, -3.2, 0))
 	var body := StaticBody3D.new()
 	body.name = "Island"
+	body.set_meta("surface", "grass")    # footsteps (scripts/footsteps.gd)
 	add_child(body)
 	var shape := CollisionShape3D.new()
 	var box := BoxShape3D.new()

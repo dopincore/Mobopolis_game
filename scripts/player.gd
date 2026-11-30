@@ -138,9 +138,15 @@ const GUN_AT := Vector3(-0.028, 0.06, 0.035)
 var gun: Node3D
 var gun_slide: Node3D
 var gun_muzzle: Node3D
-var flash: MeshInstance3D
+var flash: Node3D             # scripts/muzzle_flash.gd on the gun's muzzle
+var gun_sound: AudioStreamPlayer3D
+var reload_sound: AudioStreamPlayer3D
+var dry_sound: AudioStreamPlayer3D    # the click of an empty gun
+const Footsteps := preload("res://scripts/footsteps.gd")
+var footsteps: Footsteps      # the level sets its world (what the ground is made of)
 const Weapons := preload("res://scripts/weapons.gd")
 const GunMenu := preload("res://scripts/gun_menu.gd")
+const MuzzleFlash := preload("res://scripts/muzzle_flash.gd")
 var gun_menu: Control         # G: the row of guns to pick from, and the gun-in-hand card
 var guns := Weapons.new()     # which gun is out, its ammo, reload and recoil
 var _recoil := Vector2.ZERO   # camera climb still to come (pitch, yaw): each kick eases in over a few frames
@@ -179,6 +185,7 @@ func set_character(new_gender: String) -> void:
 		if mi.visible and (mi as MeshInstance3D).skin != null:
 			showing.append(mi)
 	body_fix.setup(skeleton, showing)                       # measured for this body
+	footsteps.setup(self, skeleton, model)                  # this body's feet
 	anim.mixer_applied.connect(_after_animation)
 	_build_gun()
 	current_anim = ""
@@ -191,6 +198,9 @@ func _ready() -> void:
 	collision_mask |= 16                 # bystanders are solid to us
 	_register_inputs()
 	Blood.warm()                         # draw the blood textures now, not on the first shot
+	footsteps = Footsteps.new()          # a step for each foot coming down, by what it lands on
+	footsteps.name = "Footsteps"
+	add_child(footsteps)
 	set_character(gender)
 	# Godot's importer turns "X_Loop" clips into a looping animation named "X".
 	arm.add_excluded_object(get_rid())
@@ -252,6 +262,12 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _physics_process(delta: float) -> void:
+	# footsteps: only on our own feet on the ground (walking up to a car door counts, sitting in it does not);
+	# running is louder, creeping quieter
+	footsteps.active = is_on_floor() and vehicle == null and not menu.visible and not bailing and not knocked_out \
+		and (auto_on or not scripted) and (stance == Stance.STAND or stance == Stance.CROUCH) and dive <= 0.0
+	footsteps.gait_db = (-7.0 if stance == Stance.CROUCH else 0.0) \
+		+ clampf(Vector2(velocity.x, velocity.z).length() - WALK_SPEED, 0.0, 4.0)
 	if menu.visible or vehicle != null or scripted or bailing:      # no sights here: camera back to normal
 		aim_blend = 0.0
 		aim_latched = false
@@ -454,6 +470,8 @@ func _physics_process(delta: float) -> void:
 		return
 
 	air_time = 0.0 if was_on_floor else air_time + delta
+	if is_on_floor() and not was_on_floor and air_time > 0.15:
+		footsteps.land(_fall_speed)              # both feet at once, harder the further the fall
 	if is_on_floor() and not was_on_floor and stance == Stance.STAND and air_time > 0.15:
 		land_time = 0.25
 		_play("Jump_Land", 0.1)
@@ -930,8 +948,10 @@ func _try_pickup() -> void:
 func _shoot() -> void:
 	var w := guns.current()
 	if not guns.can_fire():
-		if guns.ammo[guns.index] <= 0:
-			_reload()                            # empty: reload by itself
+		if guns.ammo[guns.index] <= 0 and guns.reloading <= 0.0:
+			dry_sound.pitch_scale = randf_range(0.95, 1.05)
+			dry_sound.play()                     # click: empty
+			_reload()                            # and it reloads by itself
 		return
 	guns.fired()
 	var reach: float = w.reach
@@ -1023,6 +1043,7 @@ func _recoil_camera(delta: float) -> void:
 func _reload() -> void:
 	if not guns.start_reload():
 		return
+	reload_sound.play()                          # stops by itself if the gun is put back (it goes with it)
 	if stance == Stance.STAND and is_on_floor() and anim.has_animation("Pistol_Reload"):
 		_one_shot("Pistol_Reload", 0.15)
 		busy = minf(busy, guns.current().reload)
@@ -1079,7 +1100,7 @@ func _spawn_tracer(from: Vector3, to: Vector3) -> void:
 	var m := MeshInstance3D.new()
 	var s := BoxMesh.new()
 	var length := minf(1.2, dist)
-	s.size = Vector3(0.018, 0.018, length)
+	s.size = Vector3(0.012, 0.012, length)
 	m.mesh = s
 	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var mat := StandardMaterial3D.new()
@@ -1142,35 +1163,33 @@ func _build_gun() -> void:
 	guns.fit(gun, skeleton)
 	gun_slide = gun.find_child("Slide", true, false)
 	gun_muzzle = gun.find_child("Muzzle", true, false)
-	flash = MeshInstance3D.new()
-	var fm := SphereMesh.new()
-	fm.radius = 0.035
-	fm.height = 0.16
-	flash.mesh = fm
-	var mat := StandardMaterial3D.new()
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mat.albedo_color = Color(1.0, 0.85, 0.4)
-	flash.material_override = mat
-	flash.rotation_degrees.x = 90
-	flash.position = Vector3(0, 0, 0.06)
-	flash.scale = Vector3.ONE * (w.flash as float)      # bigger guns, bigger flash
-	flash.visible = false
+	flash = MuzzleFlash.new()
+	flash.size = w.flash                         # bigger guns, bigger flash
 	gun_muzzle.add_child(flash)
-	var glow := OmniLight3D.new()
-	glow.light_color = Color(1.0, 0.8, 0.4)
-	glow.light_energy = 3.0
-	glow.omni_range = 4.0
-	flash.add_child(glow)
+	gun_sound = AudioStreamPlayer3D.new()        # each gun's own shot (tools/make_gun_sounds.py)
+	gun_sound.stream = load(w.sound)
+	gun_sound.volume_db = w.loud
+	gun_sound.unit_size = 8.0
+	gun_sound.max_polyphony = 6                  # an automatic's shots ring over each other
+	gun_muzzle.add_child(gun_sound)
+	reload_sound = AudioStreamPlayer3D.new()     # timed to the magazine coming out and going in (weapons.gd)
+	reload_sound.stream = load(w.reload_sound)
+	reload_sound.volume_db = -4.0
+	reload_sound.unit_size = 4.0
+	gun.add_child(reload_sound)
+	dry_sound = AudioStreamPlayer3D.new()
+	dry_sound.stream = preload("res://assets/sounds/guns/dry.wav")
+	dry_sound.volume_db = -6.0
+	dry_sound.unit_size = 4.0
+	gun.add_child(dry_sound)
 
 
 func _gun_fire_fx() -> void:
 	## muzzle flash, the gun jumps back in the hand, the pistol's slide snaps back and returns,
 	## a spent case flips out to the right
-	flash.visible = true
-	flash.rotation_degrees.z = randf_range(0, 360)
-	var shown_flash := flash
-	get_tree().create_timer(0.05).timeout.connect(func() -> void:
-		if is_instance_valid(shown_flash): shown_flash.visible = false)
+	flash.fire()
+	gun_sound.pitch_scale = randf_range(0.95, 1.05)      # no two shots quite the same
+	gun_sound.play()
 	if gun_slide != null:
 		var tw := gun_slide.create_tween()
 		tw.tween_property(gun_slide, "position:z", -0.032, 0.03)
@@ -1609,6 +1628,7 @@ func _update_hud() -> void:
 		text += "Car: %d%%%s" % [int(vehicle.health), "   ENGINE DEAD - press B" if vehicle.health <= 0.0 else ""]
 		speedo.kmh = vehicle.speed_kmh()
 		speedo.dead = vehicle.health <= 0.0
+		speedo.gear = vehicle.gear
 		var tyres := ""
 		for wd in vehicle.wheels:
 			tyres += "X" if wd.burst else ("o" if wd.target <= 0.0 else "O")

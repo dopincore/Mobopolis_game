@@ -6,6 +6,7 @@ const A1 := deg_to_rad(390.0)      # needle at MAX
 var kmh := 0.0
 var shown := 0.0
 var dead := false
+var gear := 1          # 0 reverse, 1..5 (car.gd's automatic)
 
 func _ready() -> void:
 	custom_minimum_size = Vector2(190, 150)
@@ -44,3 +45,6 @@ func _draw() -> void:
 	draw_string(font, c + Vector2(-bs.x * 0.5, 44.0), big, HORIZONTAL_ALIGNMENT_LEFT, -1, 30, Color(1, 0.3, 0.25) if dead else Color.WHITE)
 	var us := font.get_string_size("km/h", HORIZONTAL_ALIGNMENT_LEFT, -1, 12)
 	draw_string(font, c + Vector2(-us.x * 0.5, 60.0), "km/h", HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(1, 1, 1, 0.7))
+	var g := "R" if gear == 0 else str(gear)
+	var gs := font.get_string_size(g, HORIZONTAL_ALIGNMENT_LEFT, -1, 18)
+	draw_string(font, c + Vector2(44.0 - gs.x * 0.5, 58.0), g, HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color(1.0, 0.75, 0.3) if gear == 0 else Color(0.35, 0.85, 1.0))

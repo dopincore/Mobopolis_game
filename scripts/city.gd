@@ -52,6 +52,7 @@ func _ready() -> void:
 	cam.far = 11500.0                             # the far shore and the mountains stay in view
 	atlas.play(cam)
 	atlas.lead = player
+	player.footsteps.world = atlas                # footsteps ask it what the ground is made of
 	atlas.followed.append(player)
 	atlas.anchors.append(PLAZA)
 	atlas.sync_ground([Vector3(SPAWN.x, 0, SPAWN.y)])
@@ -122,6 +123,7 @@ func _city_props() -> void:
 			var crate := RigidBody3D.new()
 			crate.mass = 12.0
 			crate.add_to_group("target")
+			crate.set_meta("surface", "wood")      # footsteps on top of the stack
 			var c := CollisionShape3D.new()
 			var bs := BoxShape3D.new()
 			bs.size = Vector3(1.0, 1.0, 1.0)
