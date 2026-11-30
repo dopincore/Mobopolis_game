@@ -22,3 +22,14 @@ Thumbs.db
 .vscode/
 .idea/
 __pycache__/
+
+# Claude Code Game Studios — فایل‌های محلی و موقت
+.claude/settings.local.json
+.claude/agent-memory/
+.claude/worktrees/
+CLAUDE.local.md
+project.local.yaml
+production/session-logs/
+production/session-state/
+.scratch/
+docs/consistency-failures.md
