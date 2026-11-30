@@ -1,0 +1,1407 @@
+extends CharacterBody3D
+## Third-person character: walk, run, crouch, jump, pick up, shoot, crawl (prone), lie down.
+##
+## Keys (physical positions, so they work on any keyboard layout):
+##   W A S D  move        Shift  run          Space  jump
+##   C        crouch (while running: dive to prone)   Z  prone/crawl   X  lie down / get up
+##   E        pick up     Left mouse or F  shoot      Right mouse or Q  aim (hold)
+##   R        punch combo (jab, cross, hook, uppercut)   G  kick combo (low, front, roundhouse)
+##   V        guard (hold)        1..0  emotes        E also opens doors and gets in / out of the car
+##   T        talk (standing)   -- standing still for a while plays waiting animations
+##   Mouse    look        Esc    free / capture the mouse
+
+enum Stance { STAND, CROUCH, PRONE, LIE }
+
+const WALK_SPEED := 1.35
+const RUN_SPEED := 5.4
+const CROUCH_SPEED := 1.05
+const CRAWL_SPEED := 0.8
+const DIVE_TIME := 0.55
+## Ground speed each locomotion clip was animated for; playback is scaled to the
+## real speed so the feet do not slide.
+const ANIM_SPEED := { "Walk": 1.0, "Aim_Walk": 1.0, "Sprint": 3.7, "Crouch_Fwd": 0.78, "Crouch_Aim_Fwd": 0.78, "Prone_Crawl": 0.8 }
+const JUMP_VELOCITY := 4.8
+const ACCEL := 12.0
+const TURN_SPEED := 10.0
+const MOUSE_SENS := 0.003
+const PICKUP_RANGE := 1.6
+const SHOOT_RANGE := 60.0
+const CAPSULE_HEIGHT := { Stance.STAND: 1.8, Stance.CROUCH: 1.2, Stance.PRONE: 0.6, Stance.LIE: 0.6 }
+
+signal items_changed(count: int)
+signal state_changed(text: String)
+
+var stance: Stance = Stance.STAND
+var items := 0
+var busy := 0.0            # seconds left of a one-shot action (pickup, shoot, lie down, get up)
+var busy_anim := ""
+var was_on_floor := true
+var land_time := 0.0
+var current_anim := ""
+var aiming := false
+var extra_hud := ""         # a line the level adds under the controls
+var city_dof := false       # in a big world: only far distance blurs
+## Controls the player can change in the menu (M). Saved in user://controls.cfg.
+const BINDABLE := [["aim", "Aim"], ["shoot", "Shoot"], ["punch", "Punch combo"], ["kick", "Kick combo"], ["block", "Guard"],
+	["pickup", "Use / pick up / car"], ["run", "Run"], ["jump", "Jump / handbrake"], ["crouch", "Crouch"], ["prone", "Prone"]]
+const CONTROLS_FILE := "user://controls.cfg"
+var rebinding := ""            # the action waiting for a new key or mouse button
+var bind_buttons := {}
+var aim_toggle := false        # false: hold to aim, true: press once to aim, again to lower
+var aim_latched := false
+var aim_mode_button: Button
+var _defaults := {}
+var aim_blend := 0.0       # 0 = normal camera, 1 = over the shoulder, looking down the sights
+var crosshair: Control
+var on_target := false
+var dive := 0.0            # seconds left of the run -> prone dive
+var dive_dir := Vector3.ZERO
+var air_time := 0.0
+var idle_time := 0.0       # seconds spent standing still (drives the waiting animations)
+var talking := false
+var bubble: Label3D
+const ONE_PRESS := ["switch_seat", "jump", "crouch", "prone", "lie", "pickup", "shoot", "talk", "punch", "kick",
+	"repair", "emote_1", "emote_2", "emote_3", "emote_4", "emote_5", "emote_6", "emote_7", "emote_8", "emote_9", "emote_0"]
+## Character choices from the game's story: three genders, three specializations.
+const GENDERS := ["male", "female", "neutral"]
+const GENDER_LABELS := { "male": "Male", "female": "Female", "neutral": "Non-binary" }
+const Wardrobe := preload("res://scripts/wardrobe.gd")
+const BodyFix := preload("res://scripts/body_fix.gd")
+const JOBS := ["Craftsman", "Fixer", "Dealer"]
+const JOB_NOTES := {
+	"Craftsman": "Craftsman  -  builds and converts businesses.\nTake pay in cash or as extra building credit; open small and expand later.",
+	"Fixer": "Fixer  -  works the risky side of the city.\nFixed fee or a risky share on illegal jobs; sells protection; can settle a takeover for a cut.",
+	"Dealer": "Dealer  -  wins through deals.\nHold a property with a deposit, offer a swap plus cash, or rent a shift to test a shop first.",
+}
+## Each specialization carries itself differently: build, breathing, stance, walk and idle habits.
+##   scale   : width / height / depth of the body       breath : breaths per second, and how deep
+##   walk, run : speeds in m/s                           waits  : what they do when left standing
+const STYLES := {
+	"Craftsman": { "idle": "Idle_Craftsman", "walk": "Walk_Craftsman", "waits": ["Wait_Craftsman", "Wait_LookAround"],
+		"scale": Vector3(1.07, 0.98, 1.07), "breath": 0.21, "depth": 1.0, "walk_speed": 1.25, "run_speed": 5.0 },
+	"Fixer": { "idle": "Idle_Fixer", "walk": "Walk_Fixer", "waits": ["Idle_TalkingPhone", "Wait_LookAround"],
+		"scale": Vector3(0.97, 1.03, 0.97), "breath": 0.28, "depth": 0.6, "walk_speed": 1.4, "run_speed": 5.7 },
+	"Dealer": { "idle": "Idle_Dealer", "walk": "Walk_Dealer", "waits": ["Wait_Dealer", "Idle_FoldArms"],
+		"scale": Vector3(0.94, 1.0, 0.94), "breath": 0.19, "depth": 0.45, "walk_speed": 1.5, "run_speed": 5.3 },
+}
+var style: Dictionary = STYLES["Craftsman"]
+var breath_phase := 0.0
+var exertion := 0.0        # 0 = rested, 1 = out of breath
+var _base_scale := Vector3.ONE
+var gender := "male"
+var job := "Craftsman"
+var menu: Control
+var menu_note: Label
+const PUNCHES := ["Punch_Jab", "Punch_Cross", "Punch_Hook", "Punch_Uppercut"]
+const KICKS := ["Kick_Low", "Kick_Front", "Kick_Round"]
+## number key -> emote clip ("Dance" loops until you move)
+const EMOTES := { "1": "Emote_Laugh", "2": "Emote_Wave", "3": "Emote_Cheer", "4": "Yes", "5": "Idle_No",
+	"6": "Emote_Sad", "7": "Emote_Angry", "8": "Emote_Surprise", "9": "Emote_Shrug", "0": "Dance" }
+var combo := { "punch": 0, "kick": 0 }
+var combo_window := 1.1
+var since_attack := 99.0   # seconds since the last punch / kick started
+var attack_buffer := ""    # a punch / kick pressed during the previous one
+var buffer_time := 0.0
+var blocking := false
+var emote := ""
+var emote_left := 0.0
+var vehicle: Node3D        # the car we are in, if any
+var seat_side := 1         # which seat: 1 behind the wheel, -1 the passenger seat
+var seat_at := 1.0         # eases towards seat_side while sliding across the car
+var slide_wait := 0.0      # a moment settled in the seat before sliding across
+var outfit := "Work"       # "Work" = the specialization's own clothes, "Suit" = the two-piece suit
+var body_fix := BodyFix.new()
+var big_map: Control
+var speed_fx: ColorRect
+var _speed_mat: ShaderMaterial
+var _car_speed := 0.0
+var _car_accel := 0.0
+var bailing := false       # jumping out of a moving car
+var bail_drag := 6.0
+var auto_on := false       # walking by itself to a spot (a door handle, a car door)
+var auto_target := Vector3.ZERO
+var auto_yaw := 0.0
+var auto_time := 0.0
+signal auto_arrived
+var scripted := false      # true while an enter / exit sequence plays
+var _queued := {}          # one-press actions received since the last physics tick
+const DEBUG_LOG := false
+var _logf: FileAccess
+var _last_state := ""
+
+var model: Node3D
+@onready var pivot: Node3D = $CameraPivot
+@onready var arm: SpringArm3D = $CameraPivot/SpringArm
+@onready var collision: CollisionShape3D = $Collision
+var anim: AnimationPlayer
+var skeleton: Skeleton3D
+const GUN_AT := Vector3(-0.028, 0.06, 0.035)
+var gun: Node3D
+var gun_slide: Node3D
+var gun_muzzle: Node3D
+var flash: MeshInstance3D
+var hud: Label
+var speedo: Control
+var minimap: Control
+var dof: CameraAttributesPractical
+var gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
+
+
+func set_character(new_gender: String, new_job: String) -> void:
+	## Swap the body (male / female / neutral) and the outfit of the chosen specialization.
+	## Each body file holds all three outfits; the other two are hidden.
+	var yaw := model.rotation.y if model != null else PI
+	if model != null:
+		if gun != null:
+			gun.get_parent().queue_free()
+		remove_child(model)
+		model.queue_free()
+	gender = new_gender
+	job = new_job
+	model = (load("res://assets/character_%s.glb" % gender) as PackedScene).instantiate()
+	model.name = "Model"
+	add_child(model)
+	model.rotation.y = yaw
+	anim = _find(model, "AnimationPlayer")
+	skeleton = _find(model, "Skeleton3D")
+	for n in model.find_children("Icosphere*", "", true, false):
+		n.queue_free()               # helper sphere that ships inside the asset file
+	var showing := Wardrobe.dress(model, job, outfit)
+	body_fix.setup(skeleton, showing)                       # measured for this body in these clothes
+	style = STYLES[job]
+	_base_scale = skeleton.scale
+	skeleton.scale = _base_scale * (style.scale as Vector3)        # this type's build
+	anim.mixer_applied.connect(_breathe)
+	_build_gun()
+	current_anim = ""
+	anim.speed_scale = 1.0
+	_play("Drive_Car" if vehicle != null else "Idle", 0.0)
+
+
+func _ready() -> void:
+	add_to_group("player")
+	collision_mask |= 16                 # bystanders are solid to us
+	_register_inputs()
+	set_character(gender, job)
+	# Godot's importer turns "X_Loop" clips into a looping animation named "X".
+	arm.add_excluded_object(get_rid())
+	collision.shape = collision.shape.duplicate()
+	_build_hud()
+	_build_menu()
+	bubble = Label3D.new()
+	bubble.text = ". . ."
+	bubble.font_size = 96
+	bubble.outline_size = 24
+	bubble.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	bubble.no_depth_test = true
+	bubble.position = Vector3(0, 2.15, 0)
+	bubble.pixel_size = 0.004
+	bubble.visible = false
+	add_child(bubble)
+	# miniature / diorama look: long lens, soft blur in front of and behind the character
+	dof = CameraAttributesPractical.new()
+	dof.dof_blur_far_enabled = true
+	dof.dof_blur_far_distance = 14.0
+	dof.dof_blur_far_transition = 10.0
+	dof.dof_blur_near_enabled = true
+	dof.dof_blur_near_distance = 3.0
+	dof.dof_blur_near_transition = 2.0
+	dof.dof_blur_amount = 0.07
+	(arm.get_node("Camera") as Camera3D).attributes = dof
+	arm.rotation.x = -0.5
+	model.rotation.y = PI            # start facing away from the camera
+	_show_menu(true)
+
+
+func _just(action: String) -> bool:
+	return _queued.has(action)
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	# One-press actions are collected from events, so even a very short tap is never missed.
+	if aim_toggle and event.is_action_pressed("aim") and not menu.visible and vehicle == null:
+		aim_latched = not aim_latched
+	for a in ONE_PRESS:
+		if event.is_action_pressed(a):
+			_queued[a] = true
+			_log("press " + a)
+	if event.is_action_pressed("big_map") and big_map.texture != null and not menu.visible:
+		big_map.visible = not big_map.visible
+	if big_map.visible and event is InputEventMouseButton and event.pressed and event.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
+		big_map.step_zoom(1 if event.button_index == MOUSE_BUTTON_WHEEL_UP else -1)
+	if event.is_action_pressed("character_menu") and not scripted:
+		_show_menu(not menu.visible)
+	elif menu.visible:
+		pass
+	elif event.is_action_pressed("toggle_mouse"):
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED else Input.MOUSE_MODE_CAPTURED
+	elif event is InputEventMouseButton and event.pressed and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+func _physics_process(delta: float) -> void:
+	if menu.visible or vehicle != null or scripted or bailing:      # no sights here: camera back to normal
+		aim_blend = 0.0
+		aim_latched = false
+		crosshair.visible = false
+		arm.position.x = move_toward(arm.position.x, 0.0, 3.0 * delta)
+		if vehicle == null or scripted or menu.visible:
+			(arm.get_node("Camera") as Camera3D).fov = move_toward((arm.get_node("Camera") as Camera3D).fov, 38.0, 40.0 * delta)
+			_speed_look(0.0, 0.0, delta)
+	if menu.visible:                     # choosing a character: stand still, face the camera
+		var to_cam: Vector3 = arm.get_node("Camera").global_position - global_position
+		if vehicle == null:
+			model.rotation.y = lerp_angle(model.rotation.y, atan2(to_cam.x, to_cam.z), 6.0 * delta)
+		arm.spring_length = move_toward(arm.spring_length, 3.6, 9.0 * delta)
+		dof.dof_blur_far_distance = arm.spring_length + 7.0
+		velocity = Vector3.ZERO
+		if vehicle != null:
+			var seat: Transform3D = vehicle.seat(seat_side)
+			global_position = seat.origin
+			model.global_transform = Transform3D(seat.basis, seat.origin)
+			_play("Drive_Car" if seat_side == 1 else "Car_Sit", 0.3)
+		else:
+			_play(style.idle, 0.3)
+		_queued.clear()
+		return
+	if bailing:                          # thrown clear of a moving car: tumble along the ground, slowing down
+		var flat := Vector3(velocity.x, 0, velocity.z).move_toward(Vector3.ZERO, bail_drag * delta)
+		velocity = Vector3(flat.x, velocity.y - gravity * delta, flat.z)
+		move_and_slide()
+		_update_collision(delta)
+		_update_hud()
+		_queued.clear()
+		return
+	if auto_on:                          # walking to a spot on its own: real steps, turning as it goes
+		auto_time += delta
+		var to := auto_target - global_position
+		to.y = 0
+		var dist := to.length()
+		if dist > 0.07 and auto_time < 5.0:
+			var heading := to / dist
+			var pace := minf(WALK_SPEED, dist * 5.0 + 0.35)
+			velocity = Vector3(heading.x * pace, velocity.y - gravity * delta, heading.z * pace)
+			if is_on_floor():
+				velocity.y = 0.0
+			model.rotation.y = lerp_angle(model.rotation.y, atan2(heading.x, heading.z), 9.0 * delta)
+			move_and_slide()
+			_play(style.walk, 0.2)
+			anim.speed_scale = clampf(pace / 1.0, 0.5, 1.6)
+		else:
+			velocity = Vector3.ZERO
+			model.rotation.y = lerp_angle(model.rotation.y, auto_yaw, 9.0 * delta)
+			anim.speed_scale = 1.0
+			_play(style.idle, 0.25)
+			if absf(angle_difference(model.rotation.y, auto_yaw)) < 0.05:
+				model.rotation.y = auto_yaw
+				auto_on = false
+				auto_arrived.emit()
+		_update_collision(delta)
+		_update_hud()
+		_queued.clear()
+		return
+	if vehicle != null and not scripted:  # in the car: ride along with it; the car reads the keys itself
+		# which seat: slide across when asked (H), with a little hop over the middle
+		# sliding across: seated exactly as at the wheel, the body just moves sideways along the bench
+		if slide_wait > 0.0:
+			slide_wait -= delta
+		else:
+			seat_at = move_toward(seat_at, float(seat_side), delta * 1.4)
+		var across := smoothstep(0.0, 1.0, (1.0 - seat_at) * 0.5)             # 0 = driver's seat, 1 = passenger's
+		var sa: Transform3D = vehicle.seat(1)
+		var sb: Transform3D = vehicle.seat(-1)
+		var at := sa.origin.lerp(sb.origin, across)
+		global_position = at
+		model.global_transform = Transform3D(sa.basis, at)                    # lean and tilt with the car
+		var at_wheel := seat_at > 0.97
+		vehicle.driver = self if at_wheel else null
+		var resting := absf(seat_at - float(seat_side)) < 0.02 and seat_side == -1
+		_play("Car_Sit" if resting else "Drive_Car", 0.3)
+		velocity = Vector3.ZERO
+		var settled := absf(seat_at - float(seat_side)) < 0.02
+		if _just("switch_seat") and settled:
+			seat_side = -seat_side
+			slide_wait = 0.0
+			if vehicle.linear_velocity.length() > 1.0:
+				vehicle.coasting = true                                  # nobody at the wheel: it rolls on
+		# the feel of speed: the lens widens, the camera drops back under acceleration and shakes, the edges smear
+		var fwd_speed: float = vehicle.linear_velocity.dot(vehicle.global_transform.basis.z)
+		_car_accel = lerpf(_car_accel, (fwd_speed - _car_speed) / maxf(delta, 0.001), 4.0 * delta)
+		_car_speed = fwd_speed
+		_speed_look(absf(fwd_speed) * 3.6, _car_accel, delta)
+		dof.dof_blur_far_distance = 60.0
+		if _just("pickup") and settled:
+			if vehicle.linear_velocity.length() < 2.0:
+				_exit_car()
+			else:
+				_bail_out()
+		elif _just("repair"):
+			vehicle.repair()
+		_update_hud()
+		_queued.clear()
+		return
+	if scripted:                         # in the middle of an enter / exit / door sequence
+		velocity = Vector3.ZERO
+		_update_hud()
+		_queued.clear()
+		return
+	busy = maxf(busy - delta, 0.0)
+	dive = maxf(dive - delta, 0.0)
+	since_attack += delta
+	buffer_time = maxf(buffer_time - delta, 0.0)
+	land_time = maxf(land_time - delta, 0.0)
+	var on_floor := is_on_floor()
+	if not on_floor:
+		velocity.y -= gravity * delta
+
+	# camera-relative move direction
+	var input := Input.get_vector("move_left", "move_right", "move_forward", "move_back")
+	var dir := (pivot.global_transform.basis * Vector3(input.x, 0, input.y))
+	dir.y = 0
+	dir = dir.normalized() if dir.length() > 0.01 else Vector3.ZERO
+
+	# talking: T toggles it while standing; anything else ends it
+	var calm := stance == Stance.STAND and on_floor and busy <= 0.0 and dir == Vector3.ZERO and not _aim_wanted()
+	if _just("talk") and calm:
+		talking = not talking
+	elif talking and (not calm or _queued.size() > 0):
+		talking = false
+	bubble.visible = talking
+	# emotes: number keys; any movement or other key ends them
+	var picked := ""
+	for k in EMOTES:
+		if _just("emote_" + k):
+			picked = EMOTES[k]
+	if picked != "" and calm:
+		emote = picked
+		talking = false
+		emote_left = INF if picked == "Dance" else anim.get_animation(picked).length
+		current_anim = ""
+	elif emote != "" and (not calm or _queued.size() > 0 or Input.is_action_pressed("block")):
+		emote = ""
+	emote_left -= delta
+	if emote_left <= 0.0:
+		emote = ""
+	idle_time = idle_time + delta if calm and not talking and emote == "" else 0.0
+	# punches and kicks: remember a press made during the previous strike so combos chain
+	for a in ["punch", "kick"]:
+		if _just(a):
+			attack_buffer = a
+			buffer_time = 0.45
+	if buffer_time <= 0.0:
+		attack_buffer = ""
+	blocking = Input.is_action_pressed("block") and stance == Stance.STAND and on_floor and busy <= 0.0
+
+	if busy <= 0.0:
+		_handle_actions(on_floor, dir)
+	aiming = _aim_wanted() and on_floor and stance != Stance.LIE and dive <= 0.0
+
+	# horizontal speed
+	var speed := 0.0
+	if busy <= 0.0 and stance != Stance.LIE:
+		match stance:
+			Stance.STAND: speed = 0.0 if blocking else ((style.run_speed as float) if Input.is_action_pressed("run") and not aiming else (WALK_SPEED if aiming else (style.walk_speed as float)))
+			Stance.CROUCH: speed = CROUCH_SPEED
+			Stance.PRONE: speed = 0.0 if aiming else CRAWL_SPEED
+	var target := dir * speed
+	if dive > 0.0:      # sliding forward on the belly, losing speed
+		target = dive_dir * RUN_SPEED * (dive / DIVE_TIME)
+		dir = Vector3.ZERO
+	velocity.x = move_toward(velocity.x, target.x, ACCEL * delta)
+	velocity.z = move_toward(velocity.z, target.z, ACCEL * delta)
+	if aiming or (busy > 0.0 and busy_anim.ends_with("Shoot")):
+		var fwd := -pivot.global_transform.basis.z
+		model.rotation.y = lerp_angle(model.rotation.y, atan2(fwd.x, fwd.z), 14.0 * delta)
+	elif dir != Vector3.ZERO and speed > 0.0:
+		model.rotation.y = lerp_angle(model.rotation.y, atan2(dir.x, dir.z), TURN_SPEED * delta)
+	# aiming: the camera comes in over the right shoulder and zooms, the upper body follows the sights
+	aim_blend = move_toward(aim_blend, 1.0 if aiming else 0.0, 5.0 * delta)
+	var ease_aim := smoothstep(0.0, 1.0, aim_blend)
+	arm.spring_length = move_toward(arm.spring_length, lerpf(7.0, 3.3, ease_aim), 14.0 * delta)
+	arm.position.x = lerpf(0.0, 0.8, ease_aim)
+	(arm.get_node("Camera") as Camera3D).fov = lerpf(38.0, 30.0, ease_aim)
+	dof.dof_blur_far_distance = lerpf(arm.spring_length + 7.0, 80.0, ease_aim)
+	_update_crosshair()
+
+	move_and_slide()
+
+	air_time = 0.0 if was_on_floor else air_time + delta
+	if is_on_floor() and not was_on_floor and stance == Stance.STAND and air_time > 0.15:
+		land_time = 0.25
+		_play("Jump_Land", 0.1)
+	was_on_floor = is_on_floor()
+	_update_animation(dir, speed)
+	_update_collision(delta)
+	_update_hud()
+	_queued.clear()
+	var st := "%s %s aim=%s items=%d" % [Stance.keys()[stance], current_anim, aiming, items]
+	if st != _last_state:
+		_last_state = st
+		_log("state " + st)
+
+
+func _handle_actions(on_floor: bool, dir: Vector3) -> void:
+	if not on_floor:
+		return
+	if attack_buffer != "" and stance == Stance.STAND:
+		_attack(attack_buffer)
+		attack_buffer = ""
+		return
+	if stance == Stance.LIE:
+		if _just("lie") or _just("jump") or dir != Vector3.ZERO:
+			stance = Stance.STAND
+			_one_shot("Lie_GetUp", 0.15)
+		return
+	if _just("lie"):
+		stance = Stance.LIE
+		_one_shot("Lie_Down", 0.2)
+		return
+	if _just("crouch"):
+		var running := stance == Stance.STAND and Input.is_action_pressed("run") and dir != Vector3.ZERO
+		if running:      # crouch while running = dive to prone
+			stance = Stance.PRONE
+			dive = DIVE_TIME
+			dive_dir = dir
+			model.rotation.y = atan2(dir.x, dir.z)
+		else:
+			stance = Stance.STAND if stance == Stance.CROUCH else Stance.CROUCH
+	elif _just("prone"):
+		stance = Stance.STAND if stance == Stance.PRONE else Stance.PRONE
+	elif _just("jump"):
+		if stance == Stance.STAND:
+			velocity.y = JUMP_VELOCITY
+			_play("Jump_Start", 0.1)
+		else:
+			stance = Stance.STAND      # Space also stands up from crouch / prone
+	elif _just("pickup"):
+		_try_pickup()
+	elif _just("shoot"):
+		_shoot()
+
+
+func _update_animation(dir: Vector3, speed: float) -> void:
+	if busy > 0.0:
+		return
+	if busy_anim.begins_with("Kick") and current_anim == busy_anim and anim.is_playing():
+		return                      # let the kick finish its recovery
+	gun.visible = aiming
+	var moving := dir != Vector3.ZERO and speed > 0.0
+	var hspeed := Vector2(velocity.x, velocity.z).length()
+	if not is_on_floor():
+		if velocity.y < 2.0 or current_anim != "Jump_Start":
+			_play("Jump", 0.2)
+		return
+	if land_time > 0.0 and not moving:
+		return
+	match stance:
+		Stance.STAND:
+			if blocking: _play("Guard", 0.12)
+			elif aiming: _play("Aim_Walk" if moving else "Pistol_Idle", 0.15)
+			elif emote != "" and not moving: _play(emote, 0.2)
+			elif not moving: _play(_idle_clip(), 0.5)
+			elif speed > (style.walk_speed as float) + 0.5: _play("Sprint", 0.2)
+			else: _play(style.walk, 0.25)
+		Stance.CROUCH:
+			if aiming: _play("Crouch_Aim_Fwd" if moving else "Crouch_Aim", 0.15)
+			else: _play("Crouch_Fwd" if moving else "Crouch_Idle")
+		Stance.PRONE:
+			if aiming: _play("Prone_Aim", 0.2)
+			else: _play("Prone_Crawl" if moving else "Prone_Idle", 0.3)
+		Stance.LIE:
+			_play("Lie_Idle", 0.1)
+	# match playback rate to the real ground speed
+	if moving and current_anim.begins_with("Walk_"):
+		anim.speed_scale = clampf(hspeed / 1.0, 0.5, 1.7)
+	else:
+		anim.speed_scale = clampf(hspeed / ANIM_SPEED[current_anim], 0.5, 1.6) if ANIM_SPEED.has(current_anim) and moving else 1.0
+
+
+func _idle_clip() -> String:
+	## Standing still: this type's own stance, then its own habits (stretching, the phone, the watch...).
+	if talking:
+		return "Idle_Talking"
+	var waits: Array = style.waits
+	var t := fmod(idle_time, 26.0)
+	var first := anim.get_animation(waits[0]).length
+	if t >= 5.0 and t < 5.0 + minf(first, 6.0):
+		return waits[0]
+	if t >= 15.0 and t < 15.0 + minf(anim.get_animation(waits[1]).length, 7.0):
+		return waits[1]
+	return style.idle
+
+
+func _attack(kind: String) -> void:
+	## One key, a chain of different strikes: each press within a second continues the combo.
+	var list: Array = PUNCHES if kind == "punch" else KICKS
+	if since_attack > combo_window:
+		combo[kind] = 0
+	var clip: String = list[combo[kind] % list.size()]
+	combo[kind] += 1
+	since_attack = 0.0
+	_one_shot(clip, 0.08)
+	var rate := 1.0 if kind == "punch" else 1.25
+	anim.speed_scale = rate
+	var length := anim.get_animation(clip).length / rate
+	combo_window = length + 0.6   # press again within this time to continue the combo
+	busy = length * 0.74          # the next strike may start before this one fully recovers
+	await get_tree().create_timer(length * 0.42).timeout
+	var fwd := Vector3(sin(model.rotation.y), 0, cos(model.rotation.y))
+	for t in get_tree().get_nodes_in_group("target"):
+		var to: Vector3 = t.global_position - global_position
+		if to.length() < 1.7 and fwd.dot(to.normalized()) > 0.3:
+			t.apply_central_impulse(fwd * (5.0 if kind == "punch" else 9.0) + Vector3.UP * 2.0)
+	for n in get_tree().get_nodes_in_group("npc"):
+		var to_n: Vector3 = n.global_position - global_position
+		if to_n.length() < 1.5 and fwd.dot(to_n.normalized()) > 0.35:
+			n.hit(global_position, 1.0 if kind == "punch" else 1.5)
+
+
+func _walk_to(spot: Vector3, face_yaw: float) -> void:
+	## Walk there on foot (animated, turning toward the spot), then turn to face `face_yaw`.
+	auto_target = spot
+	auto_yaw = face_yaw
+	auto_time = 0.0
+	auto_on = true
+	await auto_arrived
+
+
+func _begin_scripted() -> void:
+	scripted = true
+	stance = Stance.STAND
+	emote = ""
+	talking = false
+	blocking = false
+	bubble.visible = false
+	gun.visible = false
+	anim.speed_scale = 1.0
+	current_anim = ""
+
+
+func _use_door(door: Node3D) -> void:
+	## Walk up to the handle, grip it, turn it, and push the door open (or pull it shut).
+	_begin_scripted()
+	var spot: Transform3D = door.stand_spot(global_position)
+	var facing := -spot.basis.z
+	await _walk_to(spot.origin, atan2(facing.x, facing.z))
+	_play("Door_Open", 0.15)
+	await get_tree().create_timer(0.72).timeout          # the hand has gripped and turned the handle
+	door.toggle(global_position)
+	await get_tree().create_timer(anim.get_animation("Door_Open").length - 0.8).timeout
+	_play(style.idle, 0.3)
+	scripted = false
+
+
+func _clip_len(clip: String) -> float:
+	return anim.get_animation(clip).length
+
+
+func _enter_car(car: Node3D, side := 0) -> void:
+	## Walk to the nearer front door, pull it open, step in (outside leg last), sit, pull the door shut.
+	## From the passenger side the same moves are mirrored, and then you slide across to the wheel.
+	if side == 0:
+		side = car.nearest_side(global_position)
+	if car.occupant != null:                              # somebody else's car: they are pulled out and run
+		get_tree().call_group("traffic", "evict", car, global_position)
+	var sfx := "" if side == 1 else "_Right"
+	_begin_scripted()
+	var spot: Vector3 = car.door_spot(side)
+	var to_car: Vector3 = car.seat(side).origin - spot
+	await _walk_to(spot, atan2(to_car.x, to_car.z))
+	_play("Car_Door_Open" + sfx, 0.15)
+	await get_tree().create_timer(0.6).timeout           # the hand is on the handle
+	car.set_door(true, side)
+	await get_tree().create_timer(_clip_len("Car_Door_Open") - 0.75).timeout
+	collision.disabled = true
+	arm.add_excluded_object(car.get_rid())
+	var seat: Transform3D = car.seat(side)
+	var seat_yaw := atan2(seat.basis.z.x, seat.basis.z.z)
+	_play("Car_Enter" + sfx, 0.2)
+	var tw := create_tween().set_parallel()
+	tw.tween_property(model, "rotation:y", model.rotation.y + angle_difference(model.rotation.y, seat_yaw), 0.8).set_trans(Tween.TRANS_SINE)
+	tw.tween_property(self, "global_position", seat.origin, 0.95).set_delay(0.3).set_trans(Tween.TRANS_SINE)
+	await get_tree().create_timer(_clip_len("Car_Enter") - 0.1).timeout
+	_play("Car_Door_Close" + sfx, 0.15)
+	await get_tree().create_timer(0.42).timeout          # the hand has the door
+	car.set_door(false, side)
+	await get_tree().create_timer(_clip_len("Car_Door_Close") - 0.5).timeout
+	_play("Drive_Car", 0.2)                              # the same seated pose as the driver, then over to the wheel
+	vehicle = car
+	seat_at = float(side)
+	slide_wait = 0.35
+	seat_side = 1                                        # from the passenger door: slide over to the wheel
+	if side == 1:
+		car.driver = self
+	scripted = false
+
+
+func _exit_car() -> void:
+	## Push the door open from the seat, swing the legs out and stand up beside the car; push it shut.
+	## Leaves by the door of the seat you are in.
+	scripted = true
+	var car := vehicle
+	var side := seat_side
+	var sfx := "" if side == 1 else "_Right"
+	car.driver = null
+	vehicle = null
+	_speed_look(0.0, 0.0, 1.0)
+	var seat: Transform3D = car.seat(side)
+	global_position = seat.origin
+	var yaw := atan2(seat.basis.z.x, seat.basis.z.z)
+	model.global_transform = Transform3D(Basis(Vector3.UP, yaw), model.global_position)
+	current_anim = "Car_Door_Close" + sfx
+	anim.speed_scale = 1.0
+	anim.play_backwards("Car_Door_Close" + sfx, 0.15)    # reach to the door, push it out
+	await get_tree().create_timer(0.45).timeout
+	car.set_door(true, side)
+	await get_tree().create_timer(_clip_len("Car_Door_Close") - 0.55).timeout
+	var spot: Vector3 = car.door_spot(side) + Vector3(0, 0.03, 0)
+	var away := car.global_position - spot                # ends facing the car, as when getting in
+	current_anim = "Car_Enter" + sfx
+	anim.play_backwards("Car_Enter" + sfx, 0.15)
+	var tw := create_tween().set_parallel()
+	tw.tween_property(self, "global_position", spot, 0.95).set_delay(0.45).set_trans(Tween.TRANS_SINE)
+	tw.tween_property(model, "rotation:y", yaw + angle_difference(yaw, atan2(away.x, away.z)), 0.8).set_delay(0.85).set_trans(Tween.TRANS_SINE)
+	await get_tree().create_timer(_clip_len("Car_Enter") - 0.05).timeout
+	arm.remove_excluded_object(car.get_rid())
+	collision.disabled = false
+	velocity = Vector3.ZERO
+	current_anim = ""
+	_play(style.idle, 0.3)
+	car.set_door(false, side)
+	seat_side = 1
+	seat_at = 1.0
+	scripted = false
+
+
+func _bail_out() -> void:
+	## Jump out of the moving car. Below about 25 km/h: a shoulder roll back onto the feet.
+	## Faster: hit the ground, slide to a stop, lie there a moment, then get up.
+	scripted = true
+	var car := vehicle
+	var v: Vector3 = car.linear_velocity
+	var speed := v.length()
+	var out: Vector3 = car.global_transform.basis.x * float(seat_side)   # out of the door beside this seat
+	car.driver = null
+	car.coasting = true
+	car.set_door(true, seat_side)
+	vehicle = null
+	global_position = car.door_spot(seat_side) + out * 0.4 + Vector3(0, 0.2, 0)
+	seat_side = 1
+	seat_at = 1.0
+	arm.remove_excluded_object(car.get_rid())
+	collision.disabled = false
+	add_collision_exception_with(car)
+	velocity = v * 0.85 + out * 2.5
+	var travel := Vector3(velocity.x, 0, velocity.z).normalized()
+	current_anim = ""
+	anim.speed_scale = 1.0
+	var hard := speed > 7.0
+	if hard:
+		stance = Stance.LIE                                    # low capsule while down
+		bail_drag = 7.0
+		model.global_transform = Transform3D(Basis(Vector3.UP, atan2(-travel.x, -travel.z)), model.global_position)   # falls back along the travel
+		_play("Death01", 0.1)
+		anim.speed_scale = 1.5
+	else:
+		stance = Stance.STAND
+		bail_drag = 5.0
+		model.global_transform = Transform3D(Basis(Vector3.UP, atan2(travel.x, travel.z)), model.global_position)
+		_play("Roll", 0.08)
+	bailing = true
+	await get_tree().create_timer(anim.get_animation("Death01" if hard else "Roll").length / anim.speed_scale).timeout
+	if is_instance_valid(car):
+		car.set_door(false)
+	if hard:
+		while Vector2(velocity.x, velocity.z).length() > 0.3:   # keep sliding until it runs out
+			await get_tree().physics_frame
+		await get_tree().create_timer(0.6).timeout             # lie still for a moment
+		bailing = false
+		velocity = Vector3.ZERO
+		anim.speed_scale = 1.0
+		# the get-up clip starts with the body about 0.3 m nearer the origin than the fall ends
+		var back := Vector3(sin(model.rotation.y), 0, cos(model.rotation.y))
+		global_position -= back * 0.32
+		stance = Stance.STAND
+		_play("Lie_GetUp", 0.25)
+		await get_tree().create_timer(anim.get_animation("Lie_GetUp").length - 0.1).timeout
+	bailing = false
+	velocity = Vector3.ZERO
+	stance = Stance.STAND
+	if is_instance_valid(car):
+		remove_collision_exception_with(car)
+	current_anim = ""
+	_play(style.idle, 0.25)
+	scripted = false
+
+
+func blast(from: Vector3, car: Node3D) -> void:
+	## Caught by an explosion: thrown away from it, lands on the back, lies a moment, gets up.
+	if bailing:
+		return
+	scripted = true
+	if vehicle != null:
+		vehicle = null
+		global_position = car.door_spot(seat_side) + Vector3(0, 0.3, 0)
+		seat_side = 1
+		seat_at = 1.0
+		arm.remove_excluded_object(car.get_rid())
+		collision.disabled = false
+	add_collision_exception_with(car)
+	var away := global_position - from
+	away.y = 0.0
+	away = away.normalized() if away.length() > 0.1 else Vector3.BACK
+	var power := clampf(1.3 - global_position.distance_to(from) / 8.0, 0.4, 1.0)
+	velocity = away * 11.0 * power + Vector3(0, 5.0 * power, 0)
+	stance = Stance.LIE
+	aiming = false
+	gun.visible = false
+	bail_drag = 6.0
+	model.global_transform = Transform3D(Basis(Vector3.UP, atan2(-away.x, -away.z)), model.global_position)
+	current_anim = ""
+	_play("Death01", 0.08)
+	anim.speed_scale = 1.5
+	bailing = true
+	await get_tree().create_timer(anim.get_animation("Death01").length / 1.5).timeout
+	while Vector2(velocity.x, velocity.z).length() > 0.3 or not is_on_floor():
+		await get_tree().physics_frame
+	await get_tree().create_timer(1.0).timeout
+	bailing = false
+	velocity = Vector3.ZERO
+	anim.speed_scale = 1.0
+	var back := Vector3(sin(model.rotation.y), 0, cos(model.rotation.y))
+	global_position -= back * 0.32
+	stance = Stance.STAND
+	_play("Lie_GetUp", 0.25)
+	await get_tree().create_timer(anim.get_animation("Lie_GetUp").length - 0.1).timeout
+	if is_instance_valid(car):
+		remove_collision_exception_with(car)
+	current_anim = ""
+	_play(style.idle, 0.25)
+	scripted = false
+
+
+func _try_pickup() -> void:
+	## E: the nearest thing in reach - an item, a door, or the car door.
+	var best: Node3D = null
+	var best_d := 99.0
+	for g in ["pickup", "door", "car"]:
+		for it in get_tree().get_nodes_in_group(g):
+			if g == "car" and it.exploded:
+				continue                                 # a burnt-out wreck: nothing to get into
+			var at: Vector3 = it.global_position if g == "pickup" else (it.door_spot(it.nearest_side(global_position)) if g == "car" else it.interact_point())
+			var d: float = global_position.distance_to(at)
+			if d < (PICKUP_RANGE if g == "pickup" else 3.5) and d < best_d:
+				best = it
+				best_d = d
+	if best == null:
+		return
+	if best.is_in_group("car"):
+		_enter_car(best)
+		return
+	if best.is_in_group("door"):
+		_use_door(best)
+		return
+	var to := best.global_position - global_position
+	model.rotation.y = atan2(to.x, to.z)
+	_one_shot({ Stance.STAND: "PickUp_Table", Stance.CROUCH: "Crouch_PickUp", Stance.PRONE: "Prone_PickUp" }[stance], 0.15)
+	await get_tree().create_timer(0.45).timeout
+	if is_instance_valid(best):
+		best.queue_free()
+		items += 1
+		items_changed.emit(items)
+
+
+func _shoot() -> void:
+	# face where the camera looks; shoots from the current stance
+	var fwd := -pivot.global_transform.basis.z
+	model.rotation.y = atan2(fwd.x, fwd.z)
+	gun.visible = true
+	_one_shot({ Stance.STAND: "Pistol_Shoot", Stance.CROUCH: "Crouch_Shoot", Stance.PRONE: "Prone_Shoot" }[stance], 0.08)
+	var cam: Camera3D = arm.get_node("Camera")
+	var from := cam.global_position
+	var aim_dir := -cam.global_transform.basis.z
+	var query := PhysicsRayQueryParameters3D.create(from, from + aim_dir * SHOOT_RANGE)
+	query.exclude = [get_rid()]
+	var hit := get_world_3d().direct_space_state.intersect_ray(query)
+	var end: Vector3 = hit.position if hit else from + aim_dir * SHOOT_RANGE
+	if hit and hit.collider is RigidBody3D:
+		hit.collider.apply_impulse(aim_dir * 6.0, hit.position - hit.collider.global_position)
+	if hit and hit.collider.has_method("shot"):
+		hit.collider.shot(global_position, aim_dir)
+	get_tree().call_group("npc", "alarm", global_position, 1.0)       # everyone nearby hears it
+	get_tree().call_group("traffic", "alarm", global_position, 1.0)
+	# tyres and fuel tanks are found by a second ray (they are areas, not solid bodies)
+	var parts := PhysicsRayQueryParameters3D.create(from, end + aim_dir * 1.0, 8)
+	parts.collide_with_areas = true
+	parts.collide_with_bodies = false
+	var part := get_world_3d().direct_space_state.intersect_ray(parts)
+	if part and part.collider.has_meta("car"):
+		part.collider.get_meta("car").bullet_hit(part.collider, part.position, aim_dir)
+		end = part.position
+	_gun_fire_fx()
+	_spawn_tracer(gun_muzzle.global_position, end)
+
+
+func _spawn_tracer(from: Vector3, to: Vector3) -> void:
+	var m := MeshInstance3D.new()
+	var s := SphereMesh.new()
+	s.radius = 0.04
+	s.height = 0.08
+	m.mesh = s
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(1, 0.9, 0.3)
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.material_override = mat
+	get_parent().add_child(m)
+	m.global_position = from
+	var tw := m.create_tween()
+	tw.tween_property(m, "global_position", to, clampf(from.distance_to(to) / 80.0, 0.03, 0.6))
+	tw.tween_callback(m.queue_free)
+
+
+func _one_shot(anim_name: String, blend: float) -> void:
+	anim.speed_scale = 1.0
+	current_anim = ""
+	_play(anim_name, blend)
+	busy = anim.get_animation(anim_name).length - 0.05
+	busy_anim = anim_name
+
+
+func _play(anim_name: String, blend := 0.2) -> void:
+	if current_anim == anim_name and anim.is_playing():
+		return
+	current_anim = anim_name
+	anim.play(anim_name, blend)
+
+
+func _update_collision(delta: float) -> void:
+	var cap: CapsuleShape3D = collision.shape
+	var h: float = CAPSULE_HEIGHT[stance]
+	cap.height = move_toward(cap.height, h, 3.0 * delta)
+	collision.position.y = cap.height * 0.5
+	pivot.position.y = move_toward(pivot.position.y, maxf(cap.height - 0.4, 0.5), 3.0 * delta)
+
+
+func _build_gun() -> void:
+	## The pistol (assets/pistol.glb, built in Blender - see source/pistol.blend) rides in the right hand.
+	var attach := BoneAttachment3D.new()
+	attach.bone_name = "hand_r"
+	skeleton.add_child(attach)
+	gun = (load("res://assets/pistol.glb") as PackedScene).instantiate()
+	attach.add_child(gun)
+	gun.transform = Transform3D(Basis.from_euler(Vector3(-PI / 2, 0, 0)) * Basis(Vector3.BACK, PI), GUN_AT)   # barrel along the fingers, grip into the palm
+	gun.scale = Vector3.ONE * 1.12 / (style.scale as Vector3)
+	gun.visible = false
+	gun_slide = gun.find_child("Slide", true, false)
+	gun_muzzle = gun.find_child("Muzzle", true, false)
+	flash = MeshInstance3D.new()
+	var fm := SphereMesh.new()
+	fm.radius = 0.035
+	fm.height = 0.16
+	flash.mesh = fm
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.albedo_color = Color(1.0, 0.85, 0.4)
+	flash.material_override = mat
+	flash.rotation_degrees.x = 90
+	flash.position = Vector3(0, 0, 0.06)
+	flash.visible = false
+	gun_muzzle.add_child(flash)
+	var glow := OmniLight3D.new()
+	glow.light_color = Color(1.0, 0.8, 0.4)
+	glow.light_energy = 3.0
+	glow.omni_range = 4.0
+	flash.add_child(glow)
+
+
+func _gun_fire_fx() -> void:
+	## muzzle flash, the slide snaps back and returns, a spent case flips out to the right
+	flash.visible = true
+	flash.rotation_degrees.z = randf_range(0, 360)
+	get_tree().create_timer(0.05).timeout.connect(func() -> void: flash.visible = false)
+	var tw := gun_slide.create_tween()
+	tw.tween_property(gun_slide, "position:z", -0.032, 0.03)
+	tw.tween_property(gun_slide, "position:z", 0.0, 0.09)
+	var shell := RigidBody3D.new()
+	shell.mass = 0.02
+	shell.collision_layer = 0
+	var mi := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = 0.006
+	cm.bottom_radius = 0.006
+	cm.height = 0.022
+	cm.radial_segments = 8
+	mi.mesh = cm
+	var brass := StandardMaterial3D.new()
+	brass.albedo_color = Color(0.85, 0.65, 0.25)
+	brass.metallic = 0.9
+	brass.roughness = 0.3
+	mi.material_override = brass
+	shell.add_child(mi)
+	var cs := CollisionShape3D.new()
+	var sh := SphereShape3D.new()
+	sh.radius = 0.008
+	cs.shape = sh
+	shell.add_child(cs)
+	get_parent().add_child(shell)
+	var gb := gun.global_transform.basis.orthonormalized()
+	shell.global_position = gun.global_position + gb.y * 0.04 + gb.z * 0.09
+	shell.linear_velocity = velocity - gb.x * randf_range(1.5, 2.5) + gb.y * randf_range(1.5, 2.5)
+	shell.angular_velocity = Vector3(randf_range(-20, 20), randf_range(-20, 20), randf_range(-20, 20))
+	get_tree().create_timer(4.0).timeout.connect(shell.queue_free)
+
+
+func _speed_look(kmh: float, accel: float, delta: float) -> void:
+	## Camera work that sells speed. Above ~70 km/h the field of view opens up (to 58 degrees at 220),
+	## the camera sits lower and further back, trembles, and the picture smears outwards from the road
+	## ahead. Hard acceleration leaves the camera behind for a moment; braking brings it up close.
+	var cam: Camera3D = arm.get_node("Camera")
+	var k := smoothstep(70.0, 215.0, kmh)
+	if vehicle != null and not scripted and not menu.visible:
+		cam.fov = lerpf(cam.fov, lerpf(38.0, 58.0, k) + clampf(accel * 0.35, -2.0, 4.0), minf(1.0, 5.0 * delta))
+		arm.spring_length = move_toward(arm.spring_length, 9.0 + 1.5 * k + clampf(accel * 0.16, -1.2, 1.6), 6.0 * delta)
+		var t := Time.get_ticks_msec() * 0.001
+		var rough := k * k * 0.045 + clampf(absf(accel) - 6.0, 0.0, 10.0) * 0.002
+		cam.h_offset = (sin(t * 37.0) + sin(t * 53.0 + 1.3)) * rough
+		cam.v_offset = (sin(t * 43.0 + 0.7) + sin(t * 61.0)) * rough
+	else:
+		cam.h_offset = 0.0
+		cam.v_offset = 0.0
+		k = 0.0
+	var now: float = _speed_mat.get_shader_parameter("strength") if _speed_mat.get_shader_parameter("strength") != null else 0.0
+	var blur := lerpf(now, k, minf(1.0, 6.0 * delta))
+	_speed_mat.set_shader_parameter("strength", blur)
+	speed_fx.visible = blur > 0.01
+
+
+func _update_crosshair() -> void:
+	## four ticks that close in while aiming and turn red over something a bullet would hit (tyre, tank, crate)
+	crosshair.visible = aim_blend > 0.05 and vehicle == null
+	if not crosshair.visible:
+		return
+	var cam: Camera3D = arm.get_node("Camera")
+	var from := cam.global_position
+	var to := from - cam.global_transform.basis.z * SHOOT_RANGE
+	var space := get_world_3d().direct_space_state
+	var q := PhysicsRayQueryParameters3D.create(from, to)
+	q.exclude = [get_rid()]
+	var hit := space.intersect_ray(q)
+	var end: Vector3 = hit.position if hit else to
+	var q2 := PhysicsRayQueryParameters3D.create(from, end + (to - from).normalized() * 1.0, 8)
+	q2.collide_with_areas = true
+	q2.collide_with_bodies = false
+	on_target = not space.intersect_ray(q2).is_empty() or (hit and (hit.collider is RigidBody3D or hit.collider.has_method("shot")))
+	if aiming:
+		get_tree().call_group("npc", "react_to_aim", from, (to - from).normalized())
+		get_tree().call_group("traffic", "aimed_at", from, (to - from).normalized())
+	var moving := Vector2(velocity.x, velocity.z).length() > 0.3
+	var gap := lerpf(26.0, 7.0 if not moving else 13.0, aim_blend) + (6.0 if busy > 0.0 else 0.0)
+	var col := Color(1.0, 0.25, 0.2) if on_target else Color(1, 1, 1, 0.9)
+	var i := 0
+	for d in [Vector2.UP, Vector2.DOWN, Vector2.LEFT, Vector2.RIGHT]:
+		var tick: ColorRect = crosshair.get_child(i)
+		var long := Vector2(2, 9) if d.x == 0 else Vector2(9, 2)
+		tick.size = long
+		tick.position = d * (gap + 4.5) - long * 0.5
+		tick.color = col
+		i += 1
+	(crosshair.get_child(4) as ColorRect).color = col
+
+
+func _aim_spine() -> void:
+	## bend the upper body so the gun follows the camera up and down
+	if aim_blend <= 0.01 or stance == Stance.PRONE or stance == Stance.LIE or vehicle != null or scripted:
+		return
+	var pitch := clampf(-arm.rotation.x - 0.12, -0.7, 0.8) * aim_blend
+	for bone_name in ["spine_02", "spine_03"]:
+		var b := skeleton.find_bone(bone_name)
+		var parent := skeleton.get_bone_parent(b)
+		var pg := skeleton.get_bone_global_pose(parent).basis.orthonormalized()
+		var g := skeleton.get_bone_global_pose(b).basis.orthonormalized()
+		skeleton.set_bone_pose_rotation(b, (pg.inverse() * (Basis(Vector3.RIGHT, pitch * 0.5) * g)).get_rotation_quaternion())
+
+
+func _breathe() -> void:
+	_aim_spine()
+	if vehicle == null and stance != Stance.PRONE and stance != Stance.LIE and not bailing and not current_anim.begins_with("Car_") and not current_anim.begins_with("Lie_") and current_anim != "Death01":
+		body_fix.apply()                                # hands rest on the body, never inside it
+	## Runs after the animation each frame: the chest swells and settles at this type's own pace,
+	## faster and deeper after running. Neck and shoulders are scaled back so only the ribcage moves.
+	var a := sin(breath_phase * TAU) * (style.depth as float) * (1.0 + exertion * 1.6)
+	var s := 1.0 + 0.028 * a
+	var chest := skeleton.find_bone("spine_03")
+	skeleton.set_bone_pose_scale(chest, Vector3.ONE * s)
+	for child in ["neck_01", "clavicle_l", "clavicle_r"]:
+		skeleton.set_bone_pose_scale(skeleton.find_bone(child), Vector3.ONE / s)
+
+
+func _process(delta: float) -> void:
+	var hard := Vector2(velocity.x, velocity.z).length() > (style.walk_speed as float) + 1.0
+	exertion = move_toward(exertion, 1.0 if hard else 0.0, delta * (0.25 if hard else 0.12))
+	breath_phase = fmod(breath_phase + delta * (style.breath as float) * (1.0 + exertion * 1.3), 1.0)
+
+
+func _show_menu(on: bool) -> void:
+	menu.visible = on
+	emote = ""
+	talking = false
+	bubble.visible = false
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if on else Input.MOUSE_MODE_CAPTURED
+
+
+func _build_menu() -> void:
+	## Character creation: gender and specialization, previewed live on the character.
+	var layer := CanvasLayer.new()
+	add_child(layer)
+	menu = PanelContainer.new()
+	menu.set_anchors_preset(Control.PRESET_CENTER_LEFT)
+	menu.position = Vector2(40, -372)
+	layer.add_child(menu)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 10)
+	var margin := MarginContainer.new()
+	for side in ["left", "right", "top", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, 18)
+	menu.add_child(margin)
+	margin.add_child(box)
+	var title := Label.new()
+	title.text = "MOBOPOLIS  -  your character"
+	title.add_theme_font_size_override("font_size", 22)
+	box.add_child(title)
+	for row in [["Gender", GENDERS, GENDER_LABELS], ["Specialization", JOBS, {}], ["Clothes", Wardrobe.OUTFITS, { "Work": "Work clothes", "Suit": "Suit" }]]:
+		var cap := Label.new()
+		cap.text = row[0]
+		box.add_child(cap)
+		var line := HBoxContainer.new()
+		line.add_theme_constant_override("separation", 8)
+		box.add_child(line)
+		var group := ButtonGroup.new()
+		for value in row[1]:
+			var b := Button.new()
+			b.text = row[2].get(value, value)
+			b.toggle_mode = true
+			b.button_group = group
+			b.custom_minimum_size = Vector2(120, 38)
+			b.focus_mode = Control.FOCUS_NONE
+			b.button_pressed = value == (gender if row[0] == "Gender" else (job if row[0] == "Specialization" else outfit))
+			b.pressed.connect(_menu_pick.bind(row[0], value))
+			line.add_child(b)
+	menu_note = Label.new()
+	menu_note.text = JOB_NOTES[job]
+	menu_note.custom_minimum_size = Vector2(400, 70)
+	menu_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	box.add_child(menu_note)
+	# controls: click one, then press the key or mouse button it should use
+	var ctitle := Label.new()
+	ctitle.text = "Controls  (click to change)"
+	box.add_child(ctitle)
+	var grid := GridContainer.new()
+	grid.columns = 4
+	grid.add_theme_constant_override("h_separation", 10)
+	grid.add_theme_constant_override("v_separation", 4)
+	box.add_child(grid)
+	for pair in BINDABLE:
+		var name_label := Label.new()
+		name_label.text = pair[1]
+		grid.add_child(name_label)
+		var bb := Button.new()
+		bb.custom_minimum_size = Vector2(150, 30)
+		bb.focus_mode = Control.FOCUS_NONE
+		bb.pressed.connect(func() -> void:
+			rebinding = pair[0]
+			_refresh_controls())
+		grid.add_child(bb)
+		bind_buttons[pair[0]] = bb
+	var opts := HBoxContainer.new()
+	opts.add_theme_constant_override("separation", 8)
+	box.add_child(opts)
+	aim_mode_button = Button.new()
+	aim_mode_button.custom_minimum_size = Vector2(220, 32)
+	aim_mode_button.focus_mode = Control.FOCUS_NONE
+	aim_mode_button.pressed.connect(func() -> void:
+		aim_toggle = not aim_toggle
+		aim_latched = false
+		_save_controls()
+		_refresh_controls())
+	opts.add_child(aim_mode_button)
+	var reset := Button.new()
+	reset.text = "Reset controls"
+	reset.custom_minimum_size = Vector2(150, 32)
+	reset.focus_mode = Control.FOCUS_NONE
+	reset.pressed.connect(_reset_controls)
+	opts.add_child(reset)
+	_refresh_controls()
+	var go := Button.new()
+	go.text = "Start   (M reopens this menu)"
+	go.custom_minimum_size = Vector2(0, 42)
+	go.focus_mode = Control.FOCUS_NONE
+	go.pressed.connect(_show_menu.bind(false))
+	box.add_child(go)
+
+
+func _menu_pick(kind: String, value: String) -> void:
+	if kind == "Clothes":
+		outfit = value
+		set_character(gender, job)
+	elif kind == "Gender":
+		set_character(value, job)
+	else:
+		set_character(gender, value)
+	menu_note.text = JOB_NOTES[job]
+
+
+func _build_hud() -> void:
+	var layer := CanvasLayer.new()
+	add_child(layer)
+	hud = Label.new()
+	hud.position = Vector2(16, 12)
+	hud.add_theme_font_size_override("font_size", 16)
+	hud.add_theme_color_override("font_outline_color", Color.BLACK)
+	hud.add_theme_constant_override("outline_size", 4)
+	layer.add_child(hud)
+	speedo = load("res://scripts/speedo.gd").new()
+	speedo.set_anchors_preset(Control.PRESET_CENTER_TOP)
+	speedo.position = Vector2(-95, 6)
+	speedo.visible = false
+	layer.add_child(speedo)
+	minimap = load("res://scripts/minimap.gd").new()
+	minimap.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	minimap.position = Vector2(18, -228)
+	layer.add_child(minimap)
+	minimap.setup(self)
+	crosshair = Control.new()
+	crosshair.set_anchors_preset(Control.PRESET_CENTER)
+	crosshair.visible = false
+	crosshair.mouse_filter = Control.MOUSE_FILTER_IGNORE      # it sits under the captured mouse: it must not swallow
+	layer.add_child(crosshair)                              # the clicks and the mouse movement while aiming
+	for k in 5:
+		var tick := ColorRect.new()
+		tick.size = Vector2(2, 2)
+		tick.position = Vector2(-1, -1)
+		tick.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		crosshair.add_child(tick)
+	hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	big_map = load("res://scripts/bigmap.gd").new()
+	layer.add_child(big_map)
+	# speed blur: drawn under the HUD, over the 3D view
+	var fx_layer := CanvasLayer.new()
+	fx_layer.layer = 0
+	add_child(fx_layer)
+	speed_fx = ColorRect.new()
+	speed_fx.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	speed_fx.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	speed_fx.visible = false
+	var sh := Shader.new()
+	sh.code = """shader_type canvas_item;
+uniform sampler2D screen : hint_screen_texture, filter_linear, repeat_disable;
+uniform float strength = 0.0;
+void fragment() {
+	vec2 d = SCREEN_UV - vec2(0.5, 0.54);
+	float r = length(d);
+	float w = smoothstep(0.16, 0.72, r) * strength;          // nothing in the middle, most at the edges
+	vec3 c = vec3(0.0);
+	for (int i = 0; i < 12; i++) {
+		c += texture(screen, SCREEN_UV - d * w * 0.2 * float(i) / 11.0).rgb;   // smear towards the vanishing point
+	}
+	c /= 12.0;
+	c *= 1.0 - 0.38 * strength * smoothstep(0.4, 0.95, r);     // the edges darken
+	COLOR = vec4(c, 1.0);
+}"""
+	_speed_mat = ShaderMaterial.new()
+	_speed_mat.shader = sh
+	speed_fx.material = _speed_mat
+	fx_layer.add_child(speed_fx)
+
+
+func _update_hud() -> void:
+	var text := "WASD move | %s run | %s jump | %s crouch (running: dive) | %s prone/crawl | X lie down\n%s pick up / door / car | %s aim%s | %s shoot | T talk | Esc mouse\n%s punch combo | %s kick combo | %s guard (hold) | 1-0 emotes | M character + controls | Tab map\n" % [
+		binding_label("run"), binding_label("jump"), binding_label("crouch"), binding_label("prone"), binding_label("pickup"),
+		binding_label("aim"), " (toggle)" if aim_toggle else " (hold)", binding_label("shoot"), binding_label("punch"), binding_label("kick"), binding_label("block")]
+	if vehicle != null:
+		text = "%s\nW / S throttle | A / D steer\nSpace handbrake | E get out\nH change seat | B repair\n" % ("DRIVING" if seat_side == 1 else "PASSENGER")
+		text += "Car: %d%%%s" % [int(vehicle.health), "   ENGINE DEAD - press B" if vehicle.health <= 0.0 else ""]
+		speedo.kmh = vehicle.speed_kmh()
+		speedo.dead = vehicle.health <= 0.0
+		var tyres := ""
+		for wd in vehicle.wheels:
+			tyres += "X" if wd.burst else ("o" if wd.target <= 0.0 else "O")
+		text += "    Tyres: " + tyres
+	else:
+		text += "%s %s    Stance: %s    Animation: %s    Items: %d" % [GENDER_LABELS[gender], job, Stance.keys()[stance], current_anim, items]
+	speedo.visible = vehicle != null
+	minimap.visible = not menu.visible and not big_map.visible
+	hud.visible = not big_map.visible
+	if extra_hud != "":
+		text += "\n" + extra_hud
+	hud.text = text
+
+
+func _register_inputs() -> void:
+	var keys := {
+		"move_forward": [KEY_W, KEY_UP], "move_back": [KEY_S, KEY_DOWN],
+		"move_left": [KEY_A, KEY_LEFT], "move_right": [KEY_D, KEY_RIGHT],
+		"run": [KEY_SHIFT], "jump": [KEY_SPACE], "crouch": [KEY_C], "prone": [KEY_Z],
+		"lie": [KEY_X], "pickup": [KEY_E], "shoot": [KEY_F], "aim": [KEY_Q], "talk": [KEY_T], "character_menu": [KEY_M], "repair": [KEY_B], "punch": [KEY_R], "kick": [KEY_G], "block": [KEY_V],
+		"emote_1": [KEY_1], "emote_2": [KEY_2], "emote_3": [KEY_3], "emote_4": [KEY_4], "emote_5": [KEY_5],
+		"emote_6": [KEY_6], "emote_7": [KEY_7], "emote_8": [KEY_8], "emote_9": [KEY_9], "emote_0": [KEY_0], "toggle_mouse": [KEY_ESCAPE], "travel": [KEY_J], "big_map": [KEY_TAB], "switch_seat": [KEY_H],
+	}
+	for action in keys:
+		if InputMap.has_action(action):
+			continue
+		InputMap.add_action(action)
+		for k in keys[action]:
+			var ev := InputEventKey.new()
+			ev.physical_keycode = k
+			InputMap.action_add_event(action, ev)
+	var mb := InputEventMouseButton.new()
+	mb.button_index = MOUSE_BUTTON_LEFT
+	InputMap.action_add_event("shoot", mb)
+	var rmb := InputEventMouseButton.new()
+	rmb.button_index = MOUSE_BUTTON_RIGHT
+	InputMap.action_add_event("aim", rmb)
+	for pair in BINDABLE:
+		_defaults[pair[0]] = InputMap.action_get_events(pair[0]).duplicate()
+	# the player's own choices, if any were saved
+	var cfg := ConfigFile.new()
+	if cfg.load(CONTROLS_FILE) == OK:
+		aim_toggle = cfg.get_value("options", "aim_toggle", false)
+		for pair in BINDABLE:
+			var saved: String = cfg.get_value("keys", pair[0], "")
+			var ev := _event_from_text(saved)
+			if ev != null:
+				InputMap.action_erase_events(pair[0])
+				InputMap.action_add_event(pair[0], ev)
+
+
+func _aim_wanted() -> bool:
+	return aim_latched if aim_toggle else Input.is_action_pressed("aim")
+
+
+func _event_text(ev: InputEvent) -> String:
+	if ev is InputEventMouseButton:
+		return "mouse:%d" % ev.button_index
+	if ev is InputEventKey:
+		return "key:%d" % (ev.physical_keycode if ev.physical_keycode != 0 else ev.keycode)
+	return ""
+
+
+func _event_from_text(text: String) -> InputEvent:
+	var parts := text.split(":")
+	if parts.size() != 2 or not parts[1].is_valid_int():
+		return null
+	if parts[0] == "mouse":
+		var m := InputEventMouseButton.new()
+		m.button_index = int(parts[1]) as MouseButton
+		return m
+	if parts[0] == "key":
+		var k := InputEventKey.new()
+		k.physical_keycode = int(parts[1]) as Key
+		return k
+	return null
+
+
+func _event_label(ev: InputEvent) -> String:
+	if ev is InputEventMouseButton:
+		return { MOUSE_BUTTON_LEFT: "Left click", MOUSE_BUTTON_RIGHT: "Right click", MOUSE_BUTTON_MIDDLE: "Middle click",
+			MOUSE_BUTTON_XBUTTON1: "Mouse 4", MOUSE_BUTTON_XBUTTON2: "Mouse 5" }.get(ev.button_index, "Mouse %d" % ev.button_index)
+	if ev is InputEventKey:
+		return OS.get_keycode_string(ev.physical_keycode if ev.physical_keycode != 0 else ev.keycode)
+	return "?"
+
+
+func binding_label(action: String) -> String:
+	var names := PackedStringArray()
+	for ev in InputMap.action_get_events(action):
+		names.append(_event_label(ev))
+	return " / ".join(names)
+
+
+func set_binding(action: String, ev: InputEvent) -> void:
+	## one key or mouse button per action; whatever else used that key keeps it (the player decides)
+	InputMap.action_erase_events(action)
+	InputMap.action_add_event(action, ev)
+	_save_controls()
+	_refresh_controls()
+
+
+func _save_controls() -> void:
+	var cfg := ConfigFile.new()
+	cfg.set_value("options", "aim_toggle", aim_toggle)
+	for pair in BINDABLE:
+		var evs := InputMap.action_get_events(pair[0])
+		if evs.size() == 1 and not _same_events(evs, _defaults[pair[0]]):
+			cfg.set_value("keys", pair[0], _event_text(evs[0]))
+	cfg.save(CONTROLS_FILE)
+
+
+func _same_events(a: Array, b: Array) -> bool:
+	if a.size() != b.size():
+		return false
+	for i in a.size():
+		if _event_text(a[i]) != _event_text(b[i]):
+			return false
+	return true
+
+
+func _reset_controls() -> void:
+	for pair in BINDABLE:
+		InputMap.action_erase_events(pair[0])
+		for ev in _defaults[pair[0]]:
+			InputMap.action_add_event(pair[0], ev)
+	aim_toggle = false
+	aim_latched = false
+	rebinding = ""
+	_save_controls()
+	_refresh_controls()
+
+
+func _refresh_controls() -> void:
+	for action in bind_buttons:
+		(bind_buttons[action] as Button).text = "press a key or mouse button..." if rebinding == action else binding_label(action)
+	if aim_mode_button != null:
+		aim_mode_button.text = "Aim: press once (toggle)" if aim_toggle else "Aim: hold"
+
+
+func _input(event: InputEvent) -> void:
+	## Looking around is read here, before the interface sees the mouse, so nothing on screen can ever
+	## block it (it used to freeze while aiming: the crosshair sat under the captured pointer).
+	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+		var sens := MOUSE_SENS * lerpf(1.0, 0.6, aim_blend)          # finer control down the sights
+		pivot.rotation.y -= event.relative.x * sens
+		arm.rotation.x = clampf(arm.rotation.x - event.relative.y * sens, -1.2, 0.5)
+	## while a control is waiting to be re-bound, the next key or mouse button becomes its binding
+	if rebinding == "":
+		return
+	var picked: InputEvent = null
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.physical_keycode != KEY_ESCAPE:
+			var k := InputEventKey.new()
+			k.physical_keycode = event.physical_keycode
+			picked = k
+	elif event is InputEventMouseButton and event.pressed and event.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_XBUTTON1, MOUSE_BUTTON_XBUTTON2]:
+		var m := InputEventMouseButton.new()
+		m.button_index = event.button_index
+		picked = m
+	else:
+		return
+	var action := rebinding
+	rebinding = ""
+	get_viewport().set_input_as_handled()
+	if picked != null:
+		set_binding(action, picked)
+	else:
+		_refresh_controls()
+
+
+func _find(root: Node, type: String) -> Node:
+	var found := root.find_children("*", type, true, false)
+	return found[0] if found.size() > 0 else null
+
+
+func _log(text: String) -> void:
+	if not DEBUG_LOG:
+		return
+	if _logf == null:
+		_logf = FileAccess.open("res://debug_log.txt", FileAccess.WRITE)
+	_logf.store_line("%.2f %s" % [Time.get_ticks_msec() / 1000.0, text])
+	_logf.flush()

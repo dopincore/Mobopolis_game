@@ -1,0 +1,23 @@
+# Godot cache — هر کس خودش می‌سازه
+.godot/
+.godot_old*/
+*.tmp
+*.translation
+
+# خروجی بیلد
+export/
+build/
+*.dmg
+*.pck
+*.exe
+*.app
+
+# بکاپ‌های بلندر
+*.blend1
+*.blend2
+
+# سیستم‌عامل و ادیتور
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
