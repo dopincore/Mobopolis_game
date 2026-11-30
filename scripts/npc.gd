@@ -4,11 +4,16 @@ extends CharacterBody3D
 ##   a shot or a blast nearby: runs away (some crouch first)
 ##   punched or kicked       : staggers; a second blow floors them, they come round and run
 ##   hit by a car            : thrown down; a slow knock they get up from, a fast one they do not
-##   shot                    : falls and stays down
+##   shot                    : where the bullet hits (scripts/hit_zones.gd): blood sprays out there, a wound stays on
+##                             the body and that part jolts; a head shot or enough wounds kill, an arm wound makes them
+##                             flinch and run, a leg wound brings them down to a knee and they limp off, bleeding
 ## Pavements are found by their shape: the raised strip with lower ground on both sides.
 
 const Wardrobe := preload("res://scripts/wardrobe.gd")
 const BodyFix := preload("res://scripts/body_fix.gd")
+const HitZones := preload("res://scripts/hit_zones.gd")
+const Blood := preload("res://scripts/blood.gd")
+const MAX_HEALTH := 100.0
 enum S { WALK, IDLE, TALK, FLEE, COWER, HANDS_UP, STAGGER, DOWN, DEAD }
 const CLOTHS := [Color(0.2, 0.2, 0.22), Color(0.03, 0.03, 0.035), Color(0.04, 0.06, 0.15), Color(0.25, 0.18, 0.12), Color(0.33, 0.34, 0.36), Color(0.12, 0.2, 0.16)]
 const TIES := [Color(0.4, 0.03, 0.05), Color(0.6, 0.44, 0.1), Color(0.07, 0.2, 0.13), Color(0.05, 0.1, 0.3), Color(0.1, 0.1, 0.1)]
@@ -36,6 +41,11 @@ var gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
 var water_depth := Callable()    # set by the level: func(Vector3) -> float
 var _clip := ""
 var grace := 0.0                 # seconds during which cars do not knock this one down
+var health := MAX_HEALTH
+var zones := HitZones.new()      # body parts for bullets, and the jolt where one lands
+var bleeding := 0.0              # seconds of dripping left
+var drip_in := 0.0
+var limp := 1.0                  # 1 = sound legs; less after a leg wound
 
 
 func setup(seed_value: int, gender_wanted := "") -> void:
@@ -65,6 +75,8 @@ func setup(seed_value: int, gender_wanted := "") -> void:
 	skeleton.scale *= Vector3(rng.randf_range(0.93, 1.07), rng.randf_range(0.95, 1.04), rng.randf_range(0.93, 1.07))
 	fix.setup(skeleton, showing)
 	anim.mixer_applied.connect(fix.apply)
+	zones.setup(skeleton)
+	anim.mixer_applied.connect(zones.apply)            # after the hand fix: jolts go on top of the final pose
 	walk_clip = "Walk_Formal" if suit else ["Walk", "Walk_" + job][rng.randi() % 2]
 	idle_clip = IDLES[rng.randi() % IDLES.size()]
 	pace = rng.randf_range(1.1, 1.5)
@@ -189,10 +201,58 @@ func hit(from: Vector3, power: float) -> void:
 
 
 func shot(from: Vector3, dir: Vector3) -> void:
+	## a bullet without a known spot: take it in the chest
+	var at := global_position + Vector3(0, 1.3, 0)
+	bullet({ "point": at, "exit": at + dir.normalized() * 0.3, "bone": skeleton.find_bone("spine_03"), "zone": "chest" }, from, dir)
+
+
+func bullet(hit: Dictionary, from: Vector3, dir: Vector3) -> void:
+	## a bullet at a body part (from HitZones.ray): blood, a wound, the jolt, and what it does to them
+	dir = dir.normalized()
+	var zone: String = hit.zone
+	var through: bool = zone in ["arm", "hand", "leg", "foot", "neck"]    # thin parts: it comes out the other side
+	var gush := 1.4 if zone in ["head", "neck"] else (1.0 if zone in ["chest", "belly"] else 0.7)
+	Blood.spray(self, hit.point, dir, gush)
+	Blood.wound(skeleton, hit.bone, hit.point, dir, 0.09 if zone in ["chest", "belly"] else 0.07)
+	if through:
+		Blood.wound(skeleton, hit.bone, hit.exit, -dir, 0.1)
+		Blood.spray(self, hit.exit, dir, gush * 0.7)
+	Blood.spatter(self, hit.exit if through else hit.point, dir, gush, [get_rid()])
+	zones.kick(hit.bone, hit.point, dir, HitZones.JOLT[zone] * (0.6 if state == S.DEAD else 1.0))
 	if state == S.DEAD:
-		return
+		return                                          # a body: it only jolts and bleeds
 	threat = from
-	knock(dir * 1.5 + Vector3(0, 1.0, 0), true)
+	health -= HitZones.DAMAGE[zone] * (hit.get("power", 1.0) as float)    # the gun's power (scripts/weapons.gd)
+	bleeding = maxf(bleeding, 25.0 if zone in ["chest", "belly", "neck"] else 15.0)
+	if health <= 0.0:
+		knock(dir * (2.2 if zone == "head" else 1.5) + Vector3(0, 1.0, 0), true)
+		return
+	if state == S.DOWN:
+		return                                          # already on the ground: they stay down a moment longer
+	var flat := Vector3(dir.x, 0, dir.z)
+	if is_instance_valid(partner):
+		partner.partner = null
+		partner = null
+	match zone:
+		"leg", "foot":
+			# the leg gives: down onto a knee, then off at a limp
+			limp = minf(limp, 0.55)
+			velocity = flat * 0.6
+			_enter(S.COWER)
+			timer = rng.randf_range(0.8, 1.3)
+			_clip = ""
+			_play("Crouch_Idle", 0.08)
+		"arm", "hand":
+			# a flinch where it hit, and they are off
+			_enter(S.FLEE)
+		_:
+			# head, neck, body: knocked back a step, doubled over by the hit
+			velocity = flat * 2.0
+			model.rotation.y = atan2(-flat.x, -flat.z)  # turned to face the shot
+			_enter(S.STAGGER)
+			timer = 0.8
+			_clip = ""
+			_play("Hit_Head" if zone in ["head", "neck"] else "Hit_Chest", 0.06)
 
 
 func knock(push: Vector3, fatal: bool) -> void:
@@ -204,12 +264,25 @@ func knock(push: Vector3, fatal: bool) -> void:
 		model.rotation.y = atan2(-flat.x, -flat.z)     # falls backwards, away from the blow
 	velocity = push
 	_enter(S.DEAD if fatal else S.DOWN)
+	if fatal:
+		health = 0.0
+		if bleeding > 0.0 or push.length() > 6.0:      # shot, or run over / blown up: a pool spreads under them
+			get_tree().create_timer(1.3).timeout.connect(_spill)
 	_clip = ""
 	_play("Death01", 0.08, 1.4)
 	(get_node("Shape") as CollisionShape3D).shape = _low_shape()
 	if is_instance_valid(partner):
 		partner.partner = null
 		partner = null
+
+
+func _spill() -> void:
+	## the pool, from under the middle of the body where it came to rest
+	if not is_inside_tree():
+		return
+	var spine := skeleton.find_bone("spine_02")
+	var at: Vector3 = skeleton.global_transform * skeleton.get_bone_global_pose(spine).origin if spine >= 0 else global_position
+	Blood.pool(self, at)
 
 
 func _low_shape() -> Shape3D:
@@ -238,10 +311,10 @@ func _physics_process(delta: float) -> void:
 					var back := home - global_position
 					heading = lerp_angle(heading, atan2(back.x, back.z), 0.3)
 				_steer(state == S.WALK)
-			var speed := pace if state == S.WALK else pace * 3.6
+			var speed := (pace if state == S.WALK else pace * 3.6) * limp
 			flat = Vector3(sin(heading), 0, cos(heading)) * speed
 			model.rotation.y = lerp_angle(model.rotation.y, heading, 8.0 * delta)
-			anim.speed_scale = pace / 1.25 if state == S.WALK else 1.0
+			anim.speed_scale = (pace / 1.25 if state == S.WALK else 1.0) * lerpf(1.0, limp, 0.6)
 			if timer <= 0.0:
 				if state == S.FLEE:
 					_enter(S.WALK)
@@ -288,6 +361,14 @@ func _physics_process(delta: float) -> void:
 	if state in [S.WALK, S.FLEE, S.IDLE, S.TALK, S.COWER, S.HANDS_UP]:
 		velocity.x = move_toward(velocity.x, flat.x, 10.0 * delta)
 		velocity.z = move_toward(velocity.z, flat.z, 10.0 * delta)
+	if not anim.is_playing():
+		zones.apply_still()                             # a body lying still still jolts when shot
+	if bleeding > 0.0 and state != S.DEAD:              # a wounded one leaves a trail of drops
+		bleeding -= delta
+		drip_in -= delta
+		if drip_in <= 0.0:
+			drip_in = rng.randf_range(0.25, 0.6) if Vector2(velocity.x, velocity.z).length() > 0.5 else rng.randf_range(0.9, 1.6)
+			Blood.drip(self, global_position + Vector3(rng.randf_range(-0.15, 0.15), 0, rng.randf_range(-0.15, 0.15)))
 	var before := global_position
 	move_and_slide()
 	if state == S.WALK or state == S.FLEE:             # walking into something: pick another way

@@ -5,7 +5,9 @@ extends CharacterBody3D
 ##   W A S D  move        Shift  run          Space  jump
 ##   C        crouch (while running: dive to prone)   Z  prone/crawl   X  lie down / get up
 ##   E        pick up     Left mouse or F  shoot      Right mouse or Q  aim (hold)
-##   R        punch combo (jab, cross, hook, uppercut)   G  kick combo (low, front, roundhouse)
+##   R        punch combo (jab, cross, hook, uppercut); while aiming: reload
+##   G        choose a gun (pistol, SMG, rifle, sniper: scripts/weapons.gd, scripts/gun_menu.gd)
+##   Mouse wheel  next / previous gun
 ##   V        guard (hold)        1..0  emotes        E also opens doors and gets in / out of the car
 ##   T        talk (standing)   -- standing still for a while plays waiting animations
 ##   Mouse    look        Esc    free / capture the mouse
@@ -42,8 +44,8 @@ var aiming := false
 var extra_hud := ""         # a line the level adds under the controls
 var city_dof := false       # in a big world: only far distance blurs
 ## Controls the player can change in the menu (M). Saved in user://controls.cfg.
-const BINDABLE := [["aim", "Aim"], ["shoot", "Shoot"], ["punch", "Punch combo"], ["kick", "Kick combo"], ["block", "Guard"],
-	["pickup", "Use / pick up / car"], ["run", "Run"], ["jump", "Jump / handbrake"], ["crouch", "Crouch"], ["prone", "Prone"]]
+const BINDABLE := [["aim", "Aim"], ["shoot", "Shoot"], ["punch", "Punch combo"], ["block", "Guard"],
+	["gun_menu", "Choose gun"], ["pickup", "Use / pick up / car"], ["run", "Run"], ["jump", "Jump / handbrake"], ["crouch", "Crouch"], ["prone", "Prone"]]
 const CONTROLS_FILE := "user://controls.cfg"
 var rebinding := ""            # the action waiting for a new key or mouse button
 var bind_buttons := {}
@@ -60,47 +62,45 @@ var air_time := 0.0
 var idle_time := 0.0       # seconds spent standing still (drives the waiting animations)
 var talking := false
 var bubble: Label3D
-const ONE_PRESS := ["switch_seat", "jump", "crouch", "prone", "lie", "pickup", "shoot", "talk", "punch", "kick",
-	"repair", "emote_1", "emote_2", "emote_3", "emote_4", "emote_5", "emote_6", "emote_7", "emote_8", "emote_9", "emote_0"]
-## Character choices from the game's story: three genders, three specializations.
+const ONE_PRESS := ["switch_seat", "jump", "crouch", "prone", "lie", "pickup", "shoot", "talk", "punch",
+	"next_weapon", "prev_weapon", "repair","emote_1", "emote_2", "emote_3", "emote_4", "emote_5", "emote_6", "emote_7", "emote_8", "emote_9", "emote_0"]
+## Character choice: three genders.
 const GENDERS := ["male", "female", "neutral"]
 const GENDER_LABELS := { "male": "Male", "female": "Female", "neutral": "Non-binary" }
-const Wardrobe := preload("res://scripts/wardrobe.gd")
 const BodyFix := preload("res://scripts/body_fix.gd")
-const JOBS := ["Craftsman", "Fixer", "Dealer"]
-const JOB_NOTES := {
-	"Craftsman": "Craftsman  -  builds and converts businesses.\nTake pay in cash or as extra building credit; open small and expand later.",
-	"Fixer": "Fixer  -  works the risky side of the city.\nFixed fee or a risky share on illegal jobs; sells protection; can settle a takeover for a cut.",
-	"Dealer": "Dealer  -  wins through deals.\nHold a property with a deposit, offer a swap plus cash, or rent a shift to test a shop first.",
-}
-## Each specialization carries itself differently: build, breathing, stance, walk and idle habits.
-##   scale   : width / height / depth of the body       breath : breaths per second, and how deep
-##   walk, run : speeds in m/s                           waits  : what they do when left standing
-const STYLES := {
-	"Craftsman": { "idle": "Idle_Craftsman", "walk": "Walk_Craftsman", "waits": ["Wait_Craftsman", "Wait_LookAround"],
-		"scale": Vector3(1.07, 0.98, 1.07), "breath": 0.21, "depth": 1.0, "walk_speed": 1.25, "run_speed": 5.0 },
-	"Fixer": { "idle": "Idle_Fixer", "walk": "Walk_Fixer", "waits": ["Idle_TalkingPhone", "Wait_LookAround"],
-		"scale": Vector3(0.97, 1.03, 0.97), "breath": 0.28, "depth": 0.6, "walk_speed": 1.4, "run_speed": 5.7 },
-	"Dealer": { "idle": "Idle_Dealer", "walk": "Walk_Dealer", "waits": ["Wait_Dealer", "Idle_FoldArms"],
-		"scale": Vector3(0.94, 1.0, 0.94), "breath": 0.19, "depth": 0.45, "walk_speed": 1.5, "run_speed": 5.3 },
-}
-var style: Dictionary = STYLES["Craftsman"]
-var breath_phase := 0.0
-var exertion := 0.0        # 0 = rested, 1 = out of breath
-var _base_scale := Vector3.ONE
+const Blood := preload("res://scripts/blood.gd")
+const HitZones := preload("res://scripts/hit_zones.gd")
+## Health: explosions, cars and long falls hurt; it creeps back after a few quiet seconds.
+## At zero you black out where you are and come round on your feet with full health.
+const MAX_HEALTH := 100.0
+const REGEN_DELAY := 6.0       # seconds without a new hurt before health returns
+const REGEN_RATE := 4.0        # health per second
+const SAFE_FALL := 10.0        # m/s of fall speed that does no harm (about a 5 m drop)
+var health := MAX_HEALTH
+var knocked_out := false
+var _since_hurt := 99.0
+var _hurt_flash := 0.0
+var _health_shown := MAX_HEALTH   # the pale part of the bar that trails the real value
+var _fall_speed := 0.0
+var health_bar: Control
+var hurt_fx: ColorRect
+var _hurt_mat: ShaderMaterial
+var blackout_label: Label
+## How the character carries itself: the standing and walking clips, what it does when left
+## standing a while, and its walking and running speeds (m/s).
+const STYLE := { "idle": "Idle", "walk": "Walk", "waits": ["Wait_LookAround", "Idle_TalkingPhone"],
+	"walk_speed": WALK_SPEED, "run_speed": RUN_SPEED }
+var style: Dictionary = STYLE
 var gender := "male"
-var job := "Craftsman"
 var menu: Control
-var menu_note: Label
 const PUNCHES := ["Punch_Jab", "Punch_Cross", "Punch_Hook", "Punch_Uppercut"]
-const KICKS := ["Kick_Low", "Kick_Front", "Kick_Round"]
 ## number key -> emote clip ("Dance" loops until you move)
 const EMOTES := { "1": "Emote_Laugh", "2": "Emote_Wave", "3": "Emote_Cheer", "4": "Yes", "5": "Idle_No",
 	"6": "Emote_Sad", "7": "Emote_Angry", "8": "Emote_Surprise", "9": "Emote_Shrug", "0": "Dance" }
-var combo := { "punch": 0, "kick": 0 }
+var combo := 0
 var combo_window := 1.1
-var since_attack := 99.0   # seconds since the last punch / kick started
-var attack_buffer := ""    # a punch / kick pressed during the previous one
+var since_attack := 99.0   # seconds since the last punch started
+var attack_buffer := ""    # a punch pressed during the previous one
 var buffer_time := 0.0
 var blocking := false
 var emote := ""
@@ -109,7 +109,6 @@ var vehicle: Node3D        # the car we are in, if any
 var seat_side := 1         # which seat: 1 behind the wheel, -1 the passenger seat
 var seat_at := 1.0         # eases towards seat_side while sliding across the car
 var slide_wait := 0.0      # a moment settled in the seat before sliding across
-var outfit := "Work"       # "Work" = the specialization's own clothes, "Suit" = the two-piece suit
 var body_fix := BodyFix.new()
 var big_map: Control
 var speed_fx: ColorRect
@@ -140,6 +139,10 @@ var gun: Node3D
 var gun_slide: Node3D
 var gun_muzzle: Node3D
 var flash: MeshInstance3D
+const Weapons := preload("res://scripts/weapons.gd")
+const GunMenu := preload("res://scripts/gun_menu.gd")
+var gun_menu: Control         # G: the row of guns to pick from, and the gun-in-hand card
+var guns := Weapons.new()     # which gun is out, its ammo, reload and recoil
 var hud: Label
 var speedo: Control
 var minimap: Control
@@ -147,9 +150,8 @@ var dof: CameraAttributesPractical
 var gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
 
 
-func set_character(new_gender: String, new_job: String) -> void:
-	## Swap the body (male / female / neutral) and the outfit of the chosen specialization.
-	## Each body file holds all three outfits; the other two are hidden.
+func set_character(new_gender: String) -> void:
+	## Swap the body (male / female / neutral).
 	var yaw := model.rotation.y if model != null else PI
 	if model != null:
 		if gun != null:
@@ -157,8 +159,8 @@ func set_character(new_gender: String, new_job: String) -> void:
 		remove_child(model)
 		model.queue_free()
 	gender = new_gender
-	job = new_job
-	model = (load("res://assets/character_%s.glb" % gender) as PackedScene).instantiate()
+	# the pack's own character, unchanged and without clothes (bystanders keep the dressed files)
+	model = (load("res://assets/character_%s_bare.glb" % gender) as PackedScene).instantiate()
 	model.name = "Model"
 	add_child(model)
 	model.rotation.y = yaw
@@ -166,12 +168,12 @@ func set_character(new_gender: String, new_job: String) -> void:
 	skeleton = _find(model, "Skeleton3D")
 	for n in model.find_children("Icosphere*", "", true, false):
 		n.queue_free()               # helper sphere that ships inside the asset file
-	var showing := Wardrobe.dress(model, job, outfit)
-	body_fix.setup(skeleton, showing)                       # measured for this body in these clothes
-	style = STYLES[job]
-	_base_scale = skeleton.scale
-	skeleton.scale = _base_scale * (style.scale as Vector3)        # this type's build
-	anim.mixer_applied.connect(_breathe)
+	var showing := []
+	for mi in model.find_children("*", "MeshInstance3D", true, false):
+		if mi.visible and (mi as MeshInstance3D).skin != null:
+			showing.append(mi)
+	body_fix.setup(skeleton, showing)                       # measured for this body
+	anim.mixer_applied.connect(_after_animation)
 	_build_gun()
 	current_anim = ""
 	anim.speed_scale = 1.0
@@ -182,7 +184,8 @@ func _ready() -> void:
 	add_to_group("player")
 	collision_mask |= 16                 # bystanders are solid to us
 	_register_inputs()
-	set_character(gender, job)
+	Blood.warm()                         # draw the blood textures now, not on the first shot
+	set_character(gender)
 	# Godot's importer turns "X_Loop" clips into a looping animation named "X".
 	arm.add_excluded_object(get_rid())
 	collision.shape = collision.shape.duplicate()
@@ -218,6 +221,8 @@ func _just(action: String) -> bool:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if _gun_menu_input(event):
+		return
 	# One-press actions are collected from events, so even a very short tap is never missed.
 	if aim_toggle and event.is_action_pressed("aim") and not menu.visible and vehicle == null:
 		aim_latched = not aim_latched
@@ -244,6 +249,7 @@ func _physics_process(delta: float) -> void:
 		aim_blend = 0.0
 		aim_latched = false
 		crosshair.visible = false
+		guns.update_scope(0.0, get_viewport().get_visible_rect().size)
 		arm.position.x = move_toward(arm.position.x, 0.0, 3.0 * delta)
 		if vehicle == null or scripted or menu.visible:
 			(arm.get_node("Camera") as Camera3D).fov = move_toward((arm.get_node("Camera") as Camera3D).fov, 38.0, 40.0 * delta)
@@ -345,6 +351,10 @@ func _physics_process(delta: float) -> void:
 		_update_hud()
 		_queued.clear()
 		return
+	if health <= 0.0 and not knocked_out:   # hurt while busy with something else (a jump from the car)
+		_collapse()
+		_queued.clear()
+		return
 	busy = maxf(busy - delta, 0.0)
 	dive = maxf(dive - delta, 0.0)
 	since_attack += delta
@@ -383,11 +393,12 @@ func _physics_process(delta: float) -> void:
 	if emote_left <= 0.0:
 		emote = ""
 	idle_time = idle_time + delta if calm and not talking and emote == "" else 0.0
-	# punches and kicks: remember a press made during the previous strike so combos chain
-	for a in ["punch", "kick"]:
-		if _just(a):
-			attack_buffer = a
-			buffer_time = 0.45
+	# punches: remember a press made during the previous strike so combos chain
+	if _just("punch") and _aim_wanted():
+		_reload()                                # R with the sights up reloads instead of punching
+	elif _just("punch"):
+		attack_buffer = "punch"
+		buffer_time = 0.45
 	if buffer_time <= 0.0:
 		attack_buffer = ""
 	blocking = Input.is_action_pressed("block") and stance == Stance.STAND and on_floor and busy <= 0.0
@@ -395,6 +406,7 @@ func _physics_process(delta: float) -> void:
 	if busy <= 0.0:
 		_handle_actions(on_floor, dir)
 	aiming = _aim_wanted() and on_floor and stance != Stance.LIE and dive <= 0.0
+	_weapon_actions(delta)
 
 	# horizontal speed
 	var speed := 0.0
@@ -411,7 +423,7 @@ func _physics_process(delta: float) -> void:
 	velocity.z = move_toward(velocity.z, target.z, ACCEL * delta)
 	if aiming or (busy > 0.0 and busy_anim.ends_with("Shoot")):
 		var fwd := -pivot.global_transform.basis.z
-		model.rotation.y = lerp_angle(model.rotation.y, atan2(fwd.x, fwd.z), 14.0 * delta)
+		model.rotation.y = lerp_angle(model.rotation.y, atan2(fwd.x, fwd.z) + guns.turn(), 14.0 * delta)   # long guns: a bladed stance
 	elif dir != Vector3.ZERO and speed > 0.0:
 		model.rotation.y = lerp_angle(model.rotation.y, atan2(dir.x, dir.z), TURN_SPEED * delta)
 	# aiming: the camera comes in over the right shoulder and zooms, the upper body follows the sights
@@ -419,11 +431,20 @@ func _physics_process(delta: float) -> void:
 	var ease_aim := smoothstep(0.0, 1.0, aim_blend)
 	arm.spring_length = move_toward(arm.spring_length, lerpf(7.0, 3.3, ease_aim), 14.0 * delta)
 	arm.position.x = lerpf(0.0, 0.8, ease_aim)
-	(arm.get_node("Camera") as Camera3D).fov = lerpf(38.0, 30.0, ease_aim)
+	(arm.get_node("Camera") as Camera3D).fov = lerpf(38.0, guns.current().fov, ease_aim)   # each gun has its own lens
 	dof.dof_blur_far_distance = lerpf(arm.spring_length + 7.0, 80.0, ease_aim)
 	_update_crosshair()
+	if guns.update_scope(aim_blend, get_viewport().get_visible_rect().size):
+		crosshair.visible = false                # the scope has its own cross hairs
+		dof.dof_blur_far_distance = 400.0
 
-	move_and_slide()
+	_fall_speed = -velocity.y
+	_move_with_steps(delta)
+	if is_on_floor() and not was_on_floor and _fall_speed > SAFE_FALL:
+		hurt((_fall_speed - SAFE_FALL) * 9.0, global_position + Vector3.DOWN, false, false)   # at zero: down next tick
+	if _check_cars(delta):
+		_queued.clear()
+		return
 
 	air_time = 0.0 if was_on_floor else air_time + delta
 	if is_on_floor() and not was_on_floor and stance == Stance.STAND and air_time > 0.15:
@@ -444,7 +465,7 @@ func _handle_actions(on_floor: bool, dir: Vector3) -> void:
 	if not on_floor:
 		return
 	if attack_buffer != "" and stance == Stance.STAND:
-		_attack(attack_buffer)
+		_punch()
 		attack_buffer = ""
 		return
 	if stance == Stance.LIE:
@@ -482,8 +503,6 @@ func _handle_actions(on_floor: bool, dir: Vector3) -> void:
 func _update_animation(dir: Vector3, speed: float) -> void:
 	if busy > 0.0:
 		return
-	if busy_anim.begins_with("Kick") and current_anim == busy_anim and anim.is_playing():
-		return                      # let the kick finish its recovery
 	gun.visible = aiming
 	var moving := dir != Vector3.ZERO and speed > 0.0
 	var hspeed := Vector2(velocity.x, velocity.z).length()
@@ -530,18 +549,16 @@ func _idle_clip() -> String:
 	return style.idle
 
 
-func _attack(kind: String) -> void:
+func _punch() -> void:
 	## One key, a chain of different strikes: each press within a second continues the combo.
-	var list: Array = PUNCHES if kind == "punch" else KICKS
 	if since_attack > combo_window:
-		combo[kind] = 0
-	var clip: String = list[combo[kind] % list.size()]
-	combo[kind] += 1
+		combo = 0
+	var clip: String = PUNCHES[combo % PUNCHES.size()]
+	combo += 1
 	since_attack = 0.0
 	_one_shot(clip, 0.08)
-	var rate := 1.0 if kind == "punch" else 1.25
-	anim.speed_scale = rate
-	var length := anim.get_animation(clip).length / rate
+	anim.speed_scale = 1.0
+	var length := anim.get_animation(clip).length
 	combo_window = length + 0.6   # press again within this time to continue the combo
 	busy = length * 0.74          # the next strike may start before this one fully recovers
 	await get_tree().create_timer(length * 0.42).timeout
@@ -549,11 +566,11 @@ func _attack(kind: String) -> void:
 	for t in get_tree().get_nodes_in_group("target"):
 		var to: Vector3 = t.global_position - global_position
 		if to.length() < 1.7 and fwd.dot(to.normalized()) > 0.3:
-			t.apply_central_impulse(fwd * (5.0 if kind == "punch" else 9.0) + Vector3.UP * 2.0)
+			t.apply_central_impulse(fwd * 5.0 + Vector3.UP * 2.0)
 	for n in get_tree().get_nodes_in_group("npc"):
 		var to_n: Vector3 = n.global_position - global_position
 		if to_n.length() < 1.5 and fwd.dot(to_n.normalized()) > 0.35:
-			n.hit(global_position, 1.0 if kind == "punch" else 1.5)
+			n.hit(global_position, 1.0)
 
 
 func _walk_to(spot: Vector3, face_yaw: float) -> void:
@@ -735,9 +752,21 @@ func _bail_out() -> void:
 
 
 func blast(from: Vector3, car: Node3D) -> void:
-	## Caught by an explosion: thrown away from it, lands on the back, lies a moment, gets up.
+	## Caught by an explosion: hurt by how close it was, thrown away from it, lands on the back,
+	## lies a moment, gets up (or blacks out first if it was too much).
+	var near := clampf(1.3 - global_position.distance_to(from) / 8.0, 0.4, 1.0)
+	hurt(lerpf(15.0, 100.0, (near - 0.4) / 0.6), from, true, false)
 	if bailing:
 		return
+	var away := global_position - from
+	away.y = 0.0
+	away = away.normalized() if away.length() > 0.1 else Vector3.BACK
+	_thrown(away * 11.0 * near + Vector3(0, 5.0 * near, 0), car)
+
+
+func _thrown(push: Vector3, car: Node3D) -> void:
+	## Knocked off the feet with this velocity: flies, lands on the back, slides to a stop, lies a moment,
+	## then gets up - or, with no health left, blacks out there first.
 	scripted = true
 	if vehicle != null:
 		vehicle = null
@@ -747,11 +776,9 @@ func blast(from: Vector3, car: Node3D) -> void:
 		arm.remove_excluded_object(car.get_rid())
 		collision.disabled = false
 	add_collision_exception_with(car)
-	var away := global_position - from
-	away.y = 0.0
+	var away := Vector3(push.x, 0, push.z)
 	away = away.normalized() if away.length() > 0.1 else Vector3.BACK
-	var power := clampf(1.3 - global_position.distance_to(from) / 8.0, 0.4, 1.0)
-	velocity = away * 11.0 * power + Vector3(0, 5.0 * power, 0)
+	velocity = push
 	stance = Stance.LIE
 	aiming = false
 	gun.visible = false
@@ -762,22 +789,104 @@ func blast(from: Vector3, car: Node3D) -> void:
 	anim.speed_scale = 1.5
 	bailing = true
 	await get_tree().create_timer(anim.get_animation("Death01").length / 1.5).timeout
-	while Vector2(velocity.x, velocity.z).length() > 0.3 or not is_on_floor():
+	var wait := 0.0
+	while (Vector2(velocity.x, velocity.z).length() > 0.3 or not is_on_floor()) and wait < 6.0:
+		wait += get_physics_process_delta_time()
 		await get_tree().physics_frame
 	await get_tree().create_timer(1.0).timeout
 	bailing = false
 	velocity = Vector3.ZERO
-	anim.speed_scale = 1.0
-	var back := Vector3(sin(model.rotation.y), 0, cos(model.rotation.y))
-	global_position -= back * 0.32
-	stance = Stance.STAND
-	_play("Lie_GetUp", 0.25)
-	await get_tree().create_timer(anim.get_animation("Lie_GetUp").length - 0.1).timeout
+	if health <= 0.0:
+		await _black_out()
+	await _get_up()
 	if is_instance_valid(car):
 		remove_collision_exception_with(car)
+
+
+func _get_up() -> void:
+	## from lying on the back to standing, then back in control
+	anim.speed_scale = 1.0
+	var back := Vector3(sin(model.rotation.y), 0, cos(model.rotation.y))
+	global_position -= back * 0.32       # the get-up clip starts about 0.3 m nearer the origin than the fall ends
+	stance = Stance.STAND
+	current_anim = ""
+	_play("Lie_GetUp", 0.25)
+	await get_tree().create_timer(anim.get_animation("Lie_GetUp").length - 0.1).timeout
 	current_anim = ""
 	_play(style.idle, 0.25)
 	scripted = false
+
+
+# ------------------------------------------------------------------ health
+
+func hurt(amount: float, from: Vector3, bleed := true, collapse := true) -> void:
+	## Take damage from something at `from`. With `collapse`, reaching zero drops you where you stand
+	## (callers that throw you down themselves pass false and check `health` when you land).
+	if knocked_out or amount <= 0.0 or menu.visible:
+		return
+	health = maxf(health - amount, 0.0)
+	_since_hurt = 0.0
+	_hurt_flash = clampf(_hurt_flash + 0.35 + amount / 60.0, 0.0, 1.0)
+	if bleed:
+		var chest := global_position + Vector3(0, 1.2 if stance == Stance.STAND else 0.5, 0)
+		var away := chest - from
+		Blood.spray(self, chest, away.normalized() if away.length() > 0.1 else Vector3.UP, clampf(amount / 35.0, 0.5, 1.6))
+	if health <= 0.0 and collapse and not scripted and not bailing:
+		_collapse()
+
+
+func _collapse() -> void:
+	## out of health on your feet: down where you stand, black out, come round, get up
+	scripted = true
+	aiming = false
+	aim_latched = false
+	gun.visible = false
+	talking = false
+	emote = ""
+	velocity = Vector3.ZERO
+	stance = Stance.LIE
+	current_anim = ""
+	_play("Death01", 0.12)
+	await get_tree().create_timer(anim.get_animation("Death01").length).timeout
+	await _black_out()
+	await _get_up()
+
+
+func _black_out() -> void:
+	## the screen goes dark red, then black; health comes back and the picture returns
+	knocked_out = true
+	blackout_label.visible = true
+	var tw := create_tween()
+	tw.tween_method(func(v: float) -> void: _hurt_mat.set_shader_parameter("black", v), 0.0, 1.0, 2.2)
+	await tw.finished
+	await get_tree().create_timer(1.6).timeout
+	health = MAX_HEALTH
+	_health_shown = MAX_HEALTH
+	_hurt_flash = 0.0
+	blackout_label.visible = false
+	var tw2 := create_tween()
+	tw2.tween_method(func(v: float) -> void: _hurt_mat.set_shader_parameter("black", v), 1.0, 0.0, 1.4)
+	await tw2.finished
+	knocked_out = false
+
+
+func _check_cars(delta: float) -> bool:
+	## a car (not the one you are in) driving into you: hurt by its speed and thrown off your feet
+	for car in get_tree().get_nodes_in_group("car"):
+		if car == vehicle or not (car is RigidBody3D):
+			continue
+		var v: Vector3 = car.linear_velocity
+		var speed := v.length()
+		if speed < 3.5:
+			continue
+		var local: Vector3 = car.global_transform.affine_inverse() * (global_position + Vector3(0, 0.6, 0))
+		var reach := 2.55 + speed * delta * 2.0       # look a step ahead: it must not hit us as a wall first
+		if absf(local.x) < 1.15 and absf(local.z) < reach and local.y > -0.5 and local.y < 2.0:
+			var side: Vector3 = car.global_transform.basis.x * (1.0 if local.x >= 0.0 else -1.0)
+			hurt((speed - 3.0) * 6.5, car.global_position, true, false)
+			_thrown(v * 0.85 + side * 1.5 + Vector3(0, 2.5 + speed * 0.12, 0), car)
+			return true
+	return false
 
 
 func _try_pickup() -> void:
@@ -812,18 +921,42 @@ func _try_pickup() -> void:
 
 
 func _shoot() -> void:
+	var w := guns.current()
+	if not guns.can_fire():
+		if guns.ammo[guns.index] <= 0:
+			_reload()                            # empty: reload by itself
+		return
+	guns.fired()
+	var reach: float = w.reach
 	# face where the camera looks; shoots from the current stance
 	var fwd := -pivot.global_transform.basis.z
-	model.rotation.y = atan2(fwd.x, fwd.z)
+	model.rotation.y = atan2(fwd.x, fwd.z) + guns.turn()
 	gun.visible = true
-	_one_shot({ Stance.STAND: "Pistol_Shoot", Stance.CROUCH: "Crouch_Shoot", Stance.PRONE: "Prone_Shoot" }[stance], 0.08)
+	if not (aiming and w.auto):                  # held down the sights, an automatic just recoils
+		var clip: String = { Stance.STAND: "Pistol_Shoot", Stance.CROUCH: "Crouch_Shoot", Stance.PRONE: "Prone_Shoot" }[stance]
+		if anim.current_animation == clip:
+			anim.stop(true)                      # a quick second shot starts the clip again
+		_one_shot(clip, 0.08)
 	var cam: Camera3D = arm.get_node("Camera")
 	var from := cam.global_position
-	var aim_dir := -cam.global_transform.basis.z
-	var query := PhysicsRayQueryParameters3D.create(from, from + aim_dir * SHOOT_RANGE)
+	var moving := Vector2(velocity.x, velocity.z).length() > 0.3
+	var jitter := guns.spread(moving, aiming)
+	var aim_dir := (-cam.global_transform.basis.z + Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)) * jitter).normalized()
+	# the muzzle climbs: the camera kicks up and a little to one side
+	arm.rotation.x = clampf(arm.rotation.x + (w.kick as float), -1.2, 0.5)
+	pivot.rotation.y += randf_range(-0.35, 0.35) * (w.kick as float)
+	# people are hit by body part (scripts/hit_zones.gd), not by their round collision capsule:
+	# the solid ray looks past them, then the bullet stops at the first arm, leg, head or body on its line
+	var query := PhysicsRayQueryParameters3D.create(from, from + aim_dir * reach, 0xFFFFFFFF & ~16)
 	query.exclude = [get_rid()]
 	var hit := get_world_3d().direct_space_state.intersect_ray(query)
-	var end: Vector3 = hit.position if hit else from + aim_dir * SHOOT_RANGE
+	var end: Vector3 = hit.position if hit else from + aim_dir * reach
+	var flesh := HitZones.find(get_tree(), from, aim_dir, from.distance_to(end))
+	if not flesh.is_empty():
+		hit = {}
+		end = flesh.point
+		flesh["power"] = w.power                 # each gun hits harder or softer (npc.gd scales the damage)
+		flesh.who.bullet(flesh, global_position, aim_dir)
 	if hit and hit.collider is RigidBody3D:
 		hit.collider.apply_impulse(aim_dir * 6.0, hit.position - hit.collider.global_position)
 	if hit and hit.collider.has_method("shot"):
@@ -831,7 +964,7 @@ func _shoot() -> void:
 	get_tree().call_group("npc", "alarm", global_position, 1.0)       # everyone nearby hears it
 	get_tree().call_group("traffic", "alarm", global_position, 1.0)
 	# tyres and fuel tanks are found by a second ray (they are areas, not solid bodies)
-	var parts := PhysicsRayQueryParameters3D.create(from, end + aim_dir * 1.0, 8)
+	var parts := PhysicsRayQueryParameters3D.create(from, end + aim_dir * (0.0 if not flesh.is_empty() else 1.0), 8)
 	parts.collide_with_areas = true
 	parts.collide_with_bodies = false
 	var part := get_world_3d().direct_space_state.intersect_ray(parts)
@@ -840,6 +973,68 @@ func _shoot() -> void:
 		end = part.position
 	_gun_fire_fx()
 	_spawn_tracer(gun_muzzle.global_position, end)
+
+
+func _weapon_actions(_delta: float) -> void:
+	## on foot: change guns, and fire down the sights (an automatic keeps firing while the button is held)
+	if gun_menu.is_open():
+		return                                    # clicking a card is not a shot
+	var map_open := big_map.visible and big_map.texture != null      # (only the city sets the map up)
+	if not map_open and (_just("next_weapon") or _just("prev_weapon")):
+		_switch_weapon(1 if _just("next_weapon") else -1)
+	if aiming and (Input.is_action_pressed("shoot") if guns.current().auto else _just("shoot")):
+		_shoot()
+
+
+func _reload() -> void:
+	if not guns.start_reload():
+		return
+	if stance == Stance.STAND and is_on_floor() and anim.has_animation("Pistol_Reload"):
+		_one_shot("Pistol_Reload", 0.15)
+		busy = minf(busy, guns.current().reload)
+
+
+func _gun_menu_input(event: InputEvent) -> bool:
+	## G opens the gun picker; while it is open, 1-4 take a gun, and G, Esc or the right button close it.
+	## Returns true when the event was used here.
+	var free := not menu.visible and vehicle == null and not scripted and not bailing
+	if not gun_menu.is_open():
+		if event.is_action_pressed("gun_menu") and free:
+			gun_menu.open(true)
+			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+			return true
+		return false
+	if event is InputEventKey and event.pressed and not event.echo:
+		var n: int = event.physical_keycode - KEY_1
+		if n >= 0 and n < Weapons.LIST.size():
+			_pick_weapon(n)
+			return true
+	if event.is_action_pressed("gun_menu") or event.is_action_pressed("toggle_mouse") or \
+			(event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_RIGHT):
+		_close_gun_menu()
+		return true
+	return event is InputEventKey or event is InputEventMouseButton      # nothing else gets through
+
+
+func _pick_weapon(i: int) -> void:
+	if i != guns.index:
+		_switch_weapon(i - guns.index)
+	_close_gun_menu()
+
+
+func _close_gun_menu() -> void:
+	if gun_menu.is_open():
+		gun_menu.open(false)
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+func _switch_weapon(step: int) -> void:
+	guns.cancel_reload()
+	guns.index = posmod(guns.index + step, Weapons.LIST.size())
+	var shown := gun.visible
+	gun.get_parent().queue_free()
+	_build_gun()
+	gun.visible = shown
 
 
 func _spawn_tracer(from: Vector3, to: Vector3) -> void:
@@ -883,15 +1078,25 @@ func _update_collision(delta: float) -> void:
 
 
 func _build_gun() -> void:
-	## The pistol (assets/pistol.glb, built in Blender - see source/pistol.blend) rides in the right hand.
-	var attach := BoneAttachment3D.new()
-	attach.bone_name = "hand_r"
-	skeleton.add_child(attach)
-	gun = (load("res://assets/pistol.glb") as PackedScene).instantiate()
-	attach.add_child(gun)
-	gun.transform = Transform3D(Basis.from_euler(Vector3(-PI / 2, 0, 0)) * Basis(Vector3.BACK, PI), GUN_AT)   # barrel along the fingers, grip into the palm
-	gun.scale = Vector3.ONE * 1.12 / (style.scale as Vector3)
+	## The gun out (scripts/weapons.gd) rides in the right hand: the pistol (assets/pistol.glb, built in
+	## Blender - see source/pistol.blend) or a long gun (assets/weapons/, tools/build_guns.py), which the
+	## left hand holds as well. All of them have their origin at the top of the grip.
+	var w := guns.current()
+	gun = (load(w.scene) as PackedScene).instantiate()
+	if w.has("pocket"):                          # a long gun sits in the shoulder (_hold_gun), the hands reach for it
+		var holder := Node3D.new()
+		add_child(holder)
+		holder.add_child(gun)
+		gun.scale = Vector3.ONE * (w.size as float)
+	else:
+		var attach := BoneAttachment3D.new()
+		attach.bone_name = "hand_r"
+		skeleton.add_child(attach)
+		attach.add_child(gun)
+		gun.transform = Transform3D(Basis.from_euler(Vector3(-PI / 2, 0, 0)) * Basis(Vector3.BACK, PI), GUN_AT)   # barrel along the fingers, grip into the palm
+		gun.scale = Vector3.ONE * (w.size as float)
 	gun.visible = false
+	guns.fit(gun, skeleton)
 	gun_slide = gun.find_child("Slide", true, false)
 	gun_muzzle = gun.find_child("Muzzle", true, false)
 	flash = MeshInstance3D.new()
@@ -905,6 +1110,7 @@ func _build_gun() -> void:
 	flash.material_override = mat
 	flash.rotation_degrees.x = 90
 	flash.position = Vector3(0, 0, 0.06)
+	flash.scale = Vector3.ONE * (w.flash as float)      # bigger guns, bigger flash
 	flash.visible = false
 	gun_muzzle.add_child(flash)
 	var glow := OmniLight3D.new()
@@ -915,13 +1121,17 @@ func _build_gun() -> void:
 
 
 func _gun_fire_fx() -> void:
-	## muzzle flash, the slide snaps back and returns, a spent case flips out to the right
+	## muzzle flash, the gun jumps back in the hand, the pistol's slide snaps back and returns,
+	## a spent case flips out to the right
 	flash.visible = true
 	flash.rotation_degrees.z = randf_range(0, 360)
-	get_tree().create_timer(0.05).timeout.connect(func() -> void: flash.visible = false)
-	var tw := gun_slide.create_tween()
-	tw.tween_property(gun_slide, "position:z", -0.032, 0.03)
-	tw.tween_property(gun_slide, "position:z", 0.0, 0.09)
+	var shown_flash := flash
+	get_tree().create_timer(0.05).timeout.connect(func() -> void:
+		if is_instance_valid(shown_flash): shown_flash.visible = false)
+	if gun_slide != null:
+		var tw := gun_slide.create_tween()
+		tw.tween_property(gun_slide, "position:z", -0.032, 0.03)
+		tw.tween_property(gun_slide, "position:z", 0.0, 0.09)
 	var shell := RigidBody3D.new()
 	shell.mass = 0.02
 	shell.collision_layer = 0
@@ -945,7 +1155,7 @@ func _gun_fire_fx() -> void:
 	shell.add_child(cs)
 	get_parent().add_child(shell)
 	var gb := gun.global_transform.basis.orthonormalized()
-	shell.global_position = gun.global_position + gb.y * 0.04 + gb.z * 0.09
+	shell.global_position = guns.eject.global_position if is_instance_valid(guns.eject) else gun.global_position + gb.y * 0.04 + gb.z * 0.09
 	shell.linear_velocity = velocity - gb.x * randf_range(1.5, 2.5) + gb.y * randf_range(1.5, 2.5)
 	shell.angular_velocity = Vector3(randf_range(-20, 20), randf_range(-20, 20), randf_range(-20, 20))
 	get_tree().create_timer(4.0).timeout.connect(shell.queue_free)
@@ -983,14 +1193,15 @@ func _update_crosshair() -> void:
 	var from := cam.global_position
 	var to := from - cam.global_transform.basis.z * SHOOT_RANGE
 	var space := get_world_3d().direct_space_state
-	var q := PhysicsRayQueryParameters3D.create(from, to)
+	var q := PhysicsRayQueryParameters3D.create(from, to, 0xFFFFFFFF & ~16)
 	q.exclude = [get_rid()]
 	var hit := space.intersect_ray(q)
 	var end: Vector3 = hit.position if hit else to
 	var q2 := PhysicsRayQueryParameters3D.create(from, end + (to - from).normalized() * 1.0, 8)
 	q2.collide_with_areas = true
 	q2.collide_with_bodies = false
-	on_target = not space.intersect_ray(q2).is_empty() or (hit and (hit.collider is RigidBody3D or hit.collider.has_method("shot")))
+	var person := not HitZones.find(get_tree(), from, (to - from).normalized(), from.distance_to(end)).is_empty()
+	on_target = person or not space.intersect_ray(q2).is_empty() or (hit and (hit.collider is RigidBody3D or hit.collider.has_method("shot")))
 	if aiming:
 		get_tree().call_group("npc", "react_to_aim", from, (to - from).normalized())
 		get_tree().call_group("traffic", "aimed_at", from, (to - from).normalized())
@@ -1021,24 +1232,89 @@ func _aim_spine() -> void:
 		skeleton.set_bone_pose_rotation(b, (pg.inverse() * (Basis(Vector3.RIGHT, pitch * 0.5) * g)).get_rotation_quaternion())
 
 
-func _breathe() -> void:
+func _hold_gun() -> void:
+	## a long gun: the butt in the right shoulder, the barrel where the camera looks; the arms reach for it
+	## and the hands close round it (TwoBoneIK3D and scripts/gun_hands.gd from scripts/weapons.gd run after this)
+	var w := guns.current()
+	if gun == null or not w.has("pocket") or not gun.visible:
+		return
+	var shoulder := skeleton.global_transform * skeleton.get_bone_global_pose(skeleton.find_bone("upperarm_r"))
+	var aim := -(arm.get_node("Camera") as Camera3D).global_transform.basis.z
+	var level := Basis.looking_at(-Vector3(aim.x, 0, aim.z), Vector3.UP)      # +Z along the aim, +X to the left
+	var pointing := Basis.looking_at(-aim, Vector3.UP)
+	var pocket := shoulder.origin + level * (w.pocket as Vector3)
+	(gun.get_parent() as Node3D).global_transform = Transform3D(pointing, pocket - pointing * guns.butt * (w.size as float))
+
+
+const STEP_HEIGHT := 0.25      # the highest edge we walk up without jumping (a curb, a raised slab)
+const STEP_REACH := 0.12       # how far past the edge we look for something to stand on
+
+
+func _move_with_steps(delta: float) -> void:
+	## move_and_slide, plus walking up small edges. The capsule's round bottom rolls over a lip of a few
+	## cm, but anything taller meets it as a wall and it stops dead. When that happens on the ground,
+	## the same move is tried from STEP_HEIGHT up and the character settles onto the top.
+	var want := Vector3(velocity.x, 0.0, velocity.z)
+	var start := global_transform
+	var grounded := is_on_floor()
+	move_and_slide()
+	model.position.y = move_toward(model.position.y, 0.0, 1.4 * delta)   # ease the body up after a step
+	if not grounded or want.length() < 0.2 or stance == Stance.PRONE or stance == Stance.LIE or dive > 0.0:
+		return
+	var low_wall := false
+	for i in get_slide_collision_count():
+		var c := get_slide_collision(i)
+		if c.get_angle() > floor_max_angle and c.get_position().y - start.origin.y < STEP_HEIGHT and c.get_normal().dot(want) < 0.0:
+			low_wall = true
+	if not low_wall:
+		return
+	var moved := Vector3(global_position.x - start.origin.x, 0.0, global_position.z - start.origin.z)
+	if moved.length() > want.length() * delta * 0.7:
+		return                                                  # we got along fine (sliding past it)
+	var t := start
+	if test_move(t, Vector3.UP * STEP_HEIGHT):
+		return                                                  # no head room
+	t.origin += Vector3.UP * STEP_HEIGHT
+	var ahead := want.normalized() * maxf(want.length() * delta, STEP_REACH)
+	if test_move(t, ahead):
+		return                                                  # still blocked up there: a real wall
+	t.origin += ahead
+	var hit := KinematicCollision3D.new()
+	if not test_move(t, Vector3.DOWN * (STEP_HEIGHT + 0.05), hit) or hit.get_angle() > floor_max_angle:
+		return                                                  # nothing flat to stand on
+	var top := t.origin + hit.get_travel()
+	var rise := top.y - start.origin.y
+	if rise <= 0.01:
+		return
+	global_position = top
+	velocity.x = want.x
+	velocity.z = want.z
+	velocity.y = 0.0
+	model.position.y -= rise                                    # the body catches up smoothly
+	apply_floor_snap()
+
+
+func _after_animation() -> void:
+	## Runs after the animation each frame: the upper body follows the sights, the gun sits in the
+	## hand, and the hands rest on the body, never inside it.
 	_aim_spine()
+	_hold_gun()
 	if vehicle == null and stance != Stance.PRONE and stance != Stance.LIE and not bailing and not current_anim.begins_with("Car_") and not current_anim.begins_with("Lie_") and current_anim != "Death01":
 		body_fix.apply()                                # hands rest on the body, never inside it
-	## Runs after the animation each frame: the chest swells and settles at this type's own pace,
-	## faster and deeper after running. Neck and shoulders are scaled back so only the ribcage moves.
-	var a := sin(breath_phase * TAU) * (style.depth as float) * (1.0 + exertion * 1.6)
-	var s := 1.0 + 0.028 * a
-	var chest := skeleton.find_bone("spine_03")
-	skeleton.set_bone_pose_scale(chest, Vector3.ONE * s)
-	for child in ["neck_01", "clavicle_l", "clavicle_r"]:
-		skeleton.set_bone_pose_scale(skeleton.find_bone(child), Vector3.ONE / s)
 
 
 func _process(delta: float) -> void:
-	var hard := Vector2(velocity.x, velocity.z).length() > (style.walk_speed as float) + 1.0
-	exertion = move_toward(exertion, 1.0 if hard else 0.0, delta * (0.25 if hard else 0.12))
-	breath_phase = fmod(breath_phase + delta * (style.breath as float) * (1.0 + exertion * 1.3), 1.0)
+	guns.tick(delta, gun.visible)            # cooldown, reload, the left hand on a long gun
+	gun_menu.refresh(guns, vehicle == null and not menu.visible and not (big_map.visible and big_map.texture != null))
+	# health creeps back after a quiet spell; the bar's pale trail and the red edges catch up
+	_since_hurt += delta
+	if _since_hurt > REGEN_DELAY and health > 0.0 and health < MAX_HEALTH and not knocked_out:
+		health = minf(health + REGEN_RATE * delta, MAX_HEALTH)
+	_hurt_flash = move_toward(_hurt_flash, 0.0, delta * 1.3)
+	_health_shown = health if health > _health_shown else move_toward(_health_shown, health, delta * (8.0 if _since_hurt < 0.6 else 45.0))
+	_hurt_mat.set_shader_parameter("hurt", _hurt_flash)
+	_hurt_mat.set_shader_parameter("low", 1.0 - smoothstep(10.0, 35.0, health) if health > 0.0 else 1.0)
+	_draw_health()
 
 
 func _show_menu(on: bool) -> void:
@@ -1050,7 +1326,7 @@ func _show_menu(on: bool) -> void:
 
 
 func _build_menu() -> void:
-	## Character creation: gender and specialization, previewed live on the character.
+	## Character creation: gender, previewed live on the character.
 	var layer := CanvasLayer.new()
 	add_child(layer)
 	menu = PanelContainer.new()
@@ -1068,7 +1344,7 @@ func _build_menu() -> void:
 	title.text = "MOBOPOLIS  -  your character"
 	title.add_theme_font_size_override("font_size", 22)
 	box.add_child(title)
-	for row in [["Gender", GENDERS, GENDER_LABELS], ["Specialization", JOBS, {}], ["Clothes", Wardrobe.OUTFITS, { "Work": "Work clothes", "Suit": "Suit" }]]:
+	for row in [["Gender", GENDERS, GENDER_LABELS]]:
 		var cap := Label.new()
 		cap.text = row[0]
 		box.add_child(cap)
@@ -1083,14 +1359,9 @@ func _build_menu() -> void:
 			b.button_group = group
 			b.custom_minimum_size = Vector2(120, 38)
 			b.focus_mode = Control.FOCUS_NONE
-			b.button_pressed = value == (gender if row[0] == "Gender" else (job if row[0] == "Specialization" else outfit))
+			b.button_pressed = value == gender
 			b.pressed.connect(_menu_pick.bind(row[0], value))
 			line.add_child(b)
-	menu_note = Label.new()
-	menu_note.text = JOB_NOTES[job]
-	menu_note.custom_minimum_size = Vector2(400, 70)
-	menu_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	box.add_child(menu_note)
 	# controls: click one, then press the key or mouse button it should use
 	var ctitle := Label.new()
 	ctitle.text = "Controls  (click to change)"
@@ -1140,19 +1411,85 @@ func _build_menu() -> void:
 
 
 func _menu_pick(kind: String, value: String) -> void:
-	if kind == "Clothes":
-		outfit = value
-		set_character(gender, job)
-	elif kind == "Gender":
-		set_character(value, job)
-	else:
-		set_character(gender, value)
-	menu_note.text = JOB_NOTES[job]
+	if kind == "Gender":
+		set_character(value)
+
+
+func _draw_health() -> void:
+	health_bar.visible = not menu.visible and not big_map.visible
+	var w: float = health_bar.size.x - 4.0
+	var trail: ColorRect = health_bar.get_node("Trail")
+	var fill: ColorRect = health_bar.get_node("Fill")
+	trail.size.x = w * _health_shown / MAX_HEALTH
+	fill.size.x = w * health / MAX_HEALTH
+	var k := health / MAX_HEALTH
+	fill.color = Color(0.85, 0.12, 0.1).lerp(Color(0.25, 0.78, 0.32), smoothstep(0.2, 0.7, k))
+	if health < 25.0 and health > 0.0:                       # low: the bar pulses
+		fill.color = fill.color.lightened(0.25 * (0.5 + 0.5 * sin(Time.get_ticks_msec() * 0.012)))
+	(health_bar.get_node("Value") as Label).text = "%d" % ceili(health)
 
 
 func _build_hud() -> void:
 	var layer := CanvasLayer.new()
 	add_child(layer)
+	# hurt: red at the edges of the screen, a pulse when health is low, dark red to black on blacking out
+	hurt_fx = ColorRect.new()
+	hurt_fx.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	hurt_fx.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var hsh := Shader.new()
+	hsh.code = """shader_type canvas_item;
+uniform float hurt = 0.0;
+uniform float low = 0.0;
+uniform float black = 0.0;
+void fragment() {
+	vec2 d = (UV - 0.5) * vec2(1.0, 0.82);
+	float edge = smoothstep(0.22, 0.72, length(d));
+	float pulse = 0.65 + 0.35 * sin(TIME * 5.5);
+	float a = edge * clamp(hurt * 0.85 + low * 0.6 * pulse, 0.0, 0.92);
+	vec3 c = mix(vec3(0.5, 0.0, 0.02), vec3(0.03, 0.0, 0.0), smoothstep(0.4, 1.0, black));
+	a = max(a, black * (0.55 + 0.45 * edge));
+	a = mix(a, 1.0, smoothstep(0.6, 1.0, black));
+	COLOR = vec4(c, a);
+}"""
+	_hurt_mat = ShaderMaterial.new()
+	_hurt_mat.shader = hsh
+	hurt_fx.material = _hurt_mat
+	layer.add_child(hurt_fx)
+	blackout_label = Label.new()
+	blackout_label.text = "You blacked out"
+	blackout_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	blackout_label.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	blackout_label.grow_vertical = Control.GROW_DIRECTION_BOTH
+	blackout_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	blackout_label.add_theme_font_size_override("font_size", 34)
+	blackout_label.add_theme_color_override("font_color", Color(0.85, 0.75, 0.72))
+	blackout_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	blackout_label.visible = false
+	layer.add_child(blackout_label)
+	# health bar, just above the minimap
+	health_bar = ColorRect.new()
+	(health_bar as ColorRect).color = Color(0, 0, 0, 0.55)
+	health_bar.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	health_bar.position = Vector2(18, -246)
+	health_bar.size = Vector2(210, 12)
+	health_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	for part in ["Trail", "Fill"]:
+		var r := ColorRect.new()
+		r.name = part
+		r.position = Vector2(2, 2)
+		r.size = Vector2(206, 8)
+		r.color = Color(0.95, 0.85, 0.8, 0.75) if part == "Trail" else Color(0.25, 0.78, 0.32)
+		r.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		health_bar.add_child(r)
+	var value := Label.new()
+	value.name = "Value"
+	value.position = Vector2(214, -6)
+	value.add_theme_font_size_override("font_size", 14)
+	value.add_theme_color_override("font_outline_color", Color.BLACK)
+	value.add_theme_constant_override("outline_size", 4)
+	value.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	health_bar.add_child(value)
+	layer.add_child(health_bar)
 	hud = Label.new()
 	hud.position = Vector2(16, 12)
 	hud.add_theme_font_size_override("font_size", 16)
@@ -1169,6 +1506,11 @@ func _build_hud() -> void:
 	minimap.position = Vector2(18, -228)
 	layer.add_child(minimap)
 	minimap.setup(self)
+	guns.make_scope(layer)                                  # the sniper's scope view
+	gun_menu = GunMenu.new()
+	layer.add_child(gun_menu)
+	gun_menu.build(Weapons.LIST)
+	gun_menu.picked.connect(_pick_weapon)
 	crosshair = Control.new()
 	crosshair.set_anchors_preset(Control.PRESET_CENTER)
 	crosshair.visible = false
@@ -1214,9 +1556,10 @@ void fragment() {
 
 
 func _update_hud() -> void:
-	var text := "WASD move | %s run | %s jump | %s crouch (running: dive) | %s prone/crawl | X lie down\n%s pick up / door / car | %s aim%s | %s shoot | T talk | Esc mouse\n%s punch combo | %s kick combo | %s guard (hold) | 1-0 emotes | M character + controls | Tab map\n" % [
+	var text := "WASD move | %s run | %s jump | %s crouch (running: dive) | %s prone/crawl | X lie down\n%s pick up / door / car | %s aim%s | %s shoot | T talk | Esc mouse\n%s punch combo (aiming: reload) | %s guard (hold) | %s choose gun (wheel: next) | 1-0 emotes | M character + controls | Tab map\n" % [
 		binding_label("run"), binding_label("jump"), binding_label("crouch"), binding_label("prone"), binding_label("pickup"),
-		binding_label("aim"), " (toggle)" if aim_toggle else " (hold)", binding_label("shoot"), binding_label("punch"), binding_label("kick"), binding_label("block")]
+		binding_label("aim"), " (toggle)" if aim_toggle else " (hold)", binding_label("shoot"), binding_label("punch"), binding_label("block"),
+		binding_label("gun_menu")]
 	if vehicle != null:
 		text = "%s\nW / S throttle | A / D steer\nSpace handbrake | E get out\nH change seat | B repair\n" % ("DRIVING" if seat_side == 1 else "PASSENGER")
 		text += "Car: %d%%%s" % [int(vehicle.health), "   ENGINE DEAD - press B" if vehicle.health <= 0.0 else ""]
@@ -1227,7 +1570,7 @@ func _update_hud() -> void:
 			tyres += "X" if wd.burst else ("o" if wd.target <= 0.0 else "O")
 		text += "    Tyres: " + tyres
 	else:
-		text += "%s %s    Stance: %s    Animation: %s    Items: %d" % [GENDER_LABELS[gender], job, Stance.keys()[stance], current_anim, items]
+		text += "%s    Stance: %s    Animation: %s    Items: %d    Gun: %s" % [GENDER_LABELS[gender], Stance.keys()[stance], current_anim, items, guns.hud()]
 	speedo.visible = vehicle != null
 	minimap.visible = not menu.visible and not big_map.visible
 	hud.visible = not big_map.visible
@@ -1241,9 +1584,10 @@ func _register_inputs() -> void:
 		"move_forward": [KEY_W, KEY_UP], "move_back": [KEY_S, KEY_DOWN],
 		"move_left": [KEY_A, KEY_LEFT], "move_right": [KEY_D, KEY_RIGHT],
 		"run": [KEY_SHIFT], "jump": [KEY_SPACE], "crouch": [KEY_C], "prone": [KEY_Z],
-		"lie": [KEY_X], "pickup": [KEY_E], "shoot": [KEY_F], "aim": [KEY_Q], "talk": [KEY_T], "character_menu": [KEY_M], "repair": [KEY_B], "punch": [KEY_R], "kick": [KEY_G], "block": [KEY_V],
+		"lie": [KEY_X], "pickup": [KEY_E], "shoot": [KEY_F], "aim": [KEY_Q], "talk": [KEY_T], "character_menu": [KEY_M], "repair": [KEY_B], "punch": [KEY_R], "block": [KEY_V],
 		"emote_1": [KEY_1], "emote_2": [KEY_2], "emote_3": [KEY_3], "emote_4": [KEY_4], "emote_5": [KEY_5],
 		"emote_6": [KEY_6], "emote_7": [KEY_7], "emote_8": [KEY_8], "emote_9": [KEY_9], "emote_0": [KEY_0], "toggle_mouse": [KEY_ESCAPE], "travel": [KEY_J], "big_map": [KEY_TAB], "switch_seat": [KEY_H],
+		"gun_menu": [KEY_G], "next_weapon": [], "prev_weapon": [],
 	}
 	for action in keys:
 		if InputMap.has_action(action):
@@ -1259,6 +1603,10 @@ func _register_inputs() -> void:
 	var rmb := InputEventMouseButton.new()
 	rmb.button_index = MOUSE_BUTTON_RIGHT
 	InputMap.action_add_event("aim", rmb)
+	for wheel in [[MOUSE_BUTTON_WHEEL_DOWN, "next_weapon"], [MOUSE_BUTTON_WHEEL_UP, "prev_weapon"]]:   # the wheel flips through the guns
+		var mw := InputEventMouseButton.new()
+		mw.button_index = wheel[0]
+		InputMap.action_add_event(wheel[1], mw)
 	for pair in BINDABLE:
 		_defaults[pair[0]] = InputMap.action_get_events(pair[0]).duplicate()
 	# the player's own choices, if any were saved
@@ -1367,6 +1715,7 @@ func _input(event: InputEvent) -> void:
 	## block it (it used to freeze while aiming: the crosshair sat under the captured pointer).
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		var sens := MOUSE_SENS * lerpf(1.0, 0.6, aim_blend)          # finer control down the sights
+		sens *= minf(1.0, (arm.get_node("Camera") as Camera3D).fov / 30.0)   # and finer still through a scope
 		pivot.rotation.y -= event.relative.x * sens
 		arm.rotation.x = clampf(arm.rotation.x - event.relative.y * sens, -1.2, 0.5)
 	## while a control is waiting to be re-bound, the next key or mouse button becomes its binding

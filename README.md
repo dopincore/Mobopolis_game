@@ -12,10 +12,11 @@ Open `project.godot` in Godot and press F5.
 | X | lie down / get up |
 | E | pick up the nearest yellow box |
 | Right mouse / Q (hold) | aim (standing, crouched, prone) |
-| Left mouse / F | shoot (from the current stance) |
+| Left mouse / F | shoot (from the current stance); hold for the SMG and rifle |
+| G | choose a gun: a row of cards (click one, or press 1-4; G / Esc / right mouse closes) |
+| Mouse wheel | next / previous gun |
 | T | talk (standing); standing still plays waiting animations |
-| R | punch combo: jab, cross, hook, uppercut (keep pressing) |
-| G | kick combo: low, front, roundhouse |
+| R | punch combo: jab, cross, hook, uppercut (keep pressing); while aiming: reload |
 | V (hold) | guard |
 | 1-0 | emotes: laugh, wave, cheer, yes, no, sad, angry, surprised, shrug, dance |
 | E | also: open / close the house door, get in / out of the car |
@@ -47,10 +48,14 @@ Driving uses Godot's built-in VehicleBody3D.
 
 ## Character
 
-The game opens on a character menu (M reopens it): three genders and the three specializations
-of the Mobopolis story, each with its own outfit.
+The game opens on a character menu (M reopens it) with the choice of three genders. The player has no
+specialization: one way of standing (`Idle`), walking (`Walk`, 1.35 m/s) and running (5.4 m/s), and when left
+standing it looks around or takes out the phone (`STYLE` in `scripts/player.gd`).
 
-| Specialization | Outfit |
+The bystanders' clothes come in three outfit sets (still named after the old specializations in
+`scripts/wardrobe.gd`) plus a suit:
+
+| Outfit set | Clothes |
 |---|---|
 | Craftsman | navy work coverall with hi-vis trim, work boots, hard hat |
 | Fixer | black leather jacket, dark jeans, black boots, beanie |
@@ -59,20 +64,28 @@ of the Mobopolis story, each with its own outfit.
 Bodies: Quaternius Universal Base Characters (Superhero Male / Female, Standard, CC0) with hair from the
 same pack. "Non-binary" uses the female body with a buzz cut and a looser top. The outfits and hats were
 built on the bodies in Blender (`source/character_*.blend`); each `assets/character_*.glb` holds all three.
+The bodies are the pack's own, unchanged, with its full-resolution (2048) skin, hair and eye textures.
+`tools/refit_body.py` puts them in (Blender, on each `.blend`; `pack=` points at the downloaded pack, `export=` writes
+the `.glb`): it removes only skin that every outfit hides, keeps a border under each opening, and pushes the cloth out
+wherever the body would come through (mostly the collar).
+
+**The player** uses `assets/character_*_bare.glb`: the pack's character exactly as it ships (full body, its own
+materials and textures, eyes and eyebrows) with the game's skeleton, animations and the pack hairstyle, and no
+clothes. `tools/build_bare.py` makes them from `source/character_*.blend` and the pack (the .blend is not changed).
+(Optional: `back=0.1` makes the back and shoulders 10 % slimmer; the game's files are built without it.)
+The player walks up edges up to 25 cm high (curbs, slabs) without jumping (`_move_with_steps` in `player.gd`).
+Bystanders still use the dressed `assets/character_*.glb`.
 Animations: Quaternius Universal Animation Library 1 + 2 (Standard, CC0) plus clips made in Blender.
 
+**Everyday stance.** The library's standing clips all share a fighting stance (one foot far back and turned out,
+twisted hips, dipped head, fists). `tools/relax_stance.py` (run in Blender on each `source/character_*.blend`) rebuilds
+them: feet side by side at hip width (two-bone IK), hips and chest square, head up. The four idles become 10 s loops
+with loose arms, open hands, a slow weight shift and look-around; waits, talking and emotes keep their acting on the new
+stance; walks keep their legs but get open hands, arms nearer the body and the head up. `tools/splice_clips.py` copies
+the rebuilt clips into `assets/character_*.glb` without touching anything else:
 
-## Character types (specializations)
-
-Each specialization has its own build, breathing and state animations (`STYLES` in `scripts/player.gd`):
-
-| Type | Build (w/h/d) | Breathing | Stance / walk | Waiting habits | Walk / run |
-|---|---|---|---|---|---|
-| Craftsman | 1.07 / 0.98 / 1.07 (stocky) | slow, deep | `Idle_Craftsman`, `Walk_Craftsman` | `Wait_Craftsman`, looks around | 1.25 / 5.0 m/s |
-| Fixer | 0.97 / 1.03 / 0.97 (tall, lean) | quick, shallow | `Idle_Fixer`, `Walk_Fixer` | on the phone, looks around | 1.4 / 5.7 m/s |
-| Dealer | 0.94 / 1.0 / 0.94 (slim) | calm, light | `Idle_Dealer`, `Walk_Dealer` | `Wait_Dealer`, folds arms | 1.5 / 5.3 m/s |
-
-Breathing is procedural (`_breathe`, chest bone scale after the animation) and gets faster and deeper after running.
+    Blender -b source/character_male.blend -P tools/relax_stance.py -- save export=/tmp/clips_male.glb
+    python3 tools/splice_clips.py /tmp/clips_male.glb assets/character_male.glb --check Sprint_Loop
 
 ## Car
 
@@ -86,6 +99,33 @@ Breathing is procedural (`_breathe`, chest bone scale after the animation) and g
 `assets/pistol.glb` (source: `source/pistol.blend`, built by `gun_build.py`): slide with serrations, ejection port and sights,
 barrel, frame with rail, trigger and guard, raked grip with panels, magazine base, controls. The `Slide` node kicks back on
 each shot, a flash shows at the `Muzzle` node and a brass case is thrown out.
+
+## Guns
+
+Four guns (`scripts/weapons.gd`). G opens the gun picker (`scripts/gun_menu.gd`): a card for each gun with its picture,
+rounds and fire mode; click one or press its number. The mouse wheel steps through them, and a card in the bottom-right
+corner shows the gun in hand and its rounds. Each one has its own rate of fire, damage
+(a multiplier on the body-part damage in `scripts/hit_zones.gd`), magazine, reload time, spread, recoil and lens:
+
+| Gun | Fire | Rounds | Damage | Notes |
+|---|---|---|---|---|
+| Pistol | one shot per press | 12 | x1.0 | the hand-built pistol above |
+| SMG | automatic, 12 / s | 30 | x0.6 | wide spread, short reach |
+| Rifle | automatic, 8 / s | 30 | x1.1 | tighter lens while aiming |
+| Sniper | one shot, slow | 5 | x3.5 | scope view when fully aimed, 250 m reach |
+
+R while aiming reloads (the magazine drops out and a new one goes in); an empty gun reloads by itself.
+Long guns sit with the butt in the right shoulder (placed from the body's own `upperarm_r` joint, so they fit any body),
+in a bladed stance, pointing where the camera looks. Both arms reach for the gun by IK (`TwoBoneIK3D`) and
+`scripts/gun_hands.gd` then turns the hands to the gun and closes the fingers: right hand round the grip with the trigger
+finger along the frame, left hand round the SMG's magazine or under the rifle's and sniper's fore-end. With the pistol the
+left hand comes round to cup the right.
+
+Models: Quaternius "Modular Sci-Fi Guns" (CC0): SMG_1, AR_4 and Sniper_3 with Scope_1. `tools/build_guns.py` (run in
+Blender on the downloaded pack) recolours them to the pistol's palette (blued steel, black polymer, bright steel, walnut in
+place of the pack's white and orange), scales them to real size, turns them to the pistol's axes, adds the `Muzzle`,
+`Support`, `Butt` and `Eject` markers and writes `assets/weapons/*.glb` and `source/weapons.blend`. `tools/render_gun_icons.py` renders the picker's pictures
+(`assets/weapons/icons/`).
 
 ## Tyres and fuel tank
 
@@ -116,6 +156,10 @@ down, and a four-tick crosshair closes in (wider while walking or firing) and tu
 
 `build.py` slims the male base mesh (shoulders, chest, lats, arms, thighs) before the clothes are cut from it.
 
+`tools/slim_forearms.py` makes the forearms of all three bodies 30 % narrower (skin and every sleeve together, fading
+out at the elbow and wrist). It runs on `assets/character_*.glb` and, inside Blender, on `source/character_*.blend`, and
+marks each file so a second run changes nothing.
+
 ## Changing the controls
 
 Open the menu (M): under "Controls" click an action, then press the key or mouse button it should use (Esc cancels).
@@ -135,7 +179,7 @@ ground; a car driven into it dies and B tows it back to the road. The old island
 
 - **Bystanders** (`scripts/npc.gd`, spawned by `city.gd`): about ten people on the pavements around you, in random bodies and
   clothes. They walk, stop, phone, chat in pairs. Aim at one from close by and the hands go up; a shot or an explosion makes
-  them run (some crouch first); two punches floor one; a car knocks them down (above ~40 km/h for good); a bullet kills.
+  them run (some crouch first); two punches floor one; a car knocks them down (above ~40 km/h for good); bullets hurt by body part (see Health and blood).
   Pavements are found by shape (the raised strip beside a road), so people appear wherever the city has pavements.
 - **Big map** (Tab): the whole region, drawn from `assets/city_map.jpg` (rendered from the atlas, 2.2 m per pixel), with your
   position and heading, the cars and the J-travel places. Mouse wheel zooms in on you.
@@ -148,6 +192,24 @@ ground; a car driven into it dies and B tows it back to the road. The old island
 - **Hands out of the body** (`scripts/body_fix.gd`): measured per body and outfit, applied after every animation frame.
 - **Suit**: a second outfit for every body (menu > Clothes): shirt, tie, jacket with lapels, trousers, oxfords; colour per
   specialization (`scripts/wardrobe.gd`).
+
+## Health and blood
+
+- **Your health** (bar above the minimap): explosions (by distance), cars driving into you (by speed, and you are thrown
+  down) and falls of more than about 5 m hurt. The screen edges flash red on a hit and pulse when health is low. After
+  6 s without a new hurt it comes back at 4 per second. At zero you black out where you are and come round with full health.
+- **Where a bullet hits** (`scripts/hit_zones.gd`): people are hit by body part, not by their collision capsule. Capsules
+  along the animated bones (head, neck, chest, belly, hips, arms, hands, legs, feet) are read at the moment of the shot,
+  so a swinging arm, a leg mid-step or a body on the ground is hit exactly, and a bullet past the side or between the
+  legs misses. Damage per part (`DAMAGE`): head 100 (kills), neck 70, chest 40, belly 34, leg 24, arm 18, foot 12, hand 10;
+  bystanders have 100.
+- **Reaction**: the part that was hit jolts in the bullet's direction (the bone and the two above it swing about their
+  roots and settle back into the animation in about 0.75 s; a body on the ground jolts too). Head, neck and body:
+  knocked back a step with `Hit_Head` / `Hit_Chest`. Arm: a flinch and they run. Leg: down onto a knee, then they limp off.
+- **Blood** (`scripts/blood.gd`, textures drawn in code): droplets spray out along the bullet and a few back out of the
+  entry, with a dark haze; a wound mark is painted onto the skin or clothes where the bullet went in (and out, through
+  arms, legs and neck) and moves with that bone; splashes land on the wall or car behind and on the ground below; a
+  wounded bystander leaves drops as they go, and a pool spreads under a body. Up to 160 marks stay; they fade after about 2 minutes.
 
 ## Traffic (bystanders driving)
 
