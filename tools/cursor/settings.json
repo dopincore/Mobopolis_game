@@ -1,0 +1,5 @@
+{
+  "godotTools.editorPath.godot4": "/Users/mx2h3/Projects/_tools/Godot 4.7.2.app/Contents/MacOS/Godot",
+  "files.exclude": { "**/.godot": true, "**/.godot_old_4.4": true, "**/*.uid": true, "**/*.import": true },
+  "search.exclude": { "regional_atlas/**/*.res": true }
+}

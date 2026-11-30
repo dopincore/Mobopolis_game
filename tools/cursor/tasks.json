@@ -1,0 +1,22 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "▶ Run Mobopolis (Godot 4.7.2)",
+      "type": "process",
+      "command": "/Users/mx2h3/Projects/_tools/Godot 4.7.2.app/Contents/MacOS/Godot",
+      "args": ["--path", "${workspaceFolder}"],
+      "group": { "kind": "build", "isDefault": true },
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "✎ Open in Godot Editor",
+      "type": "process",
+      "command": "/Users/mx2h3/Projects/_tools/Godot 4.7.2.app/Contents/MacOS/Godot",
+      "args": ["--path", "${workspaceFolder}", "-e"],
+      "presentation": { "reveal": "silent", "panel": "dedicated" },
+      "problemMatcher": []
+    }
+  ]
+}

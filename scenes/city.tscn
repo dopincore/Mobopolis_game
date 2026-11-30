@@ -1,6 +1,6 @@
-[gd_scene load_steps=3 format=3]
+[gd_scene load_steps=3 format=3 uid="uid://cg3xr1fvo72gb"]
 
-[ext_resource type="Script" path="res://scripts/city.gd" id="1"]
+[ext_resource type="Script" uid="uid://r3w6tndtuf3t" path="res://scripts/city.gd" id="1"]
 [ext_resource type="PackedScene" path="res://scenes/player.tscn" id="2"]
 
 [node name="City" type="Node3D"]
