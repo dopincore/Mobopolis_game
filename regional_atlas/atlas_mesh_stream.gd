@@ -2,7 +2,7 @@ extends RefCounted
 ## A tile keeps its current mesh until its replacement is resident. Only the main
 ## thread installs meshes; ResourceLoader reads and decompresses them on workers.
 const CACHE_BYTES := 192 * 1024 * 1024
-const MAX_READS := 2
+const MAX_READS := 4
 const INSTALL_BUDGET_USEC := 1400
 
 var targets: Dictionary = {}

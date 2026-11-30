@@ -143,6 +143,12 @@ const Weapons := preload("res://scripts/weapons.gd")
 const GunMenu := preload("res://scripts/gun_menu.gd")
 var gun_menu: Control         # G: the row of guns to pick from, and the gun-in-hand card
 var guns := Weapons.new()     # which gun is out, its ammo, reload and recoil
+var _recoil := Vector2.ZERO   # camera climb still to come (pitch, yaw): each kick eases in over a few frames
+var _recoil_back := 0.0       # how far the aim settles back down once the trigger is let go
+var _burst := 0               # shots in this burst: a long burst climbs harder
+var _drift := 0.0             # which way the burst wanders sideways
+var _since_shot := 1.0
+var _shake := 0.0             # a short tremble of the camera on each shot
 var hud: Label
 var speedo: Control
 var minimap: Control
@@ -201,12 +207,13 @@ func _ready() -> void:
 	bubble.pixel_size = 0.004
 	bubble.visible = false
 	add_child(bubble)
-	# miniature / diorama look: long lens, soft blur in front of and behind the character
+	# long lens; the miniature / diorama blur in front of and behind the character is off (set
+	# both *_enabled to true to bring it back)
 	dof = CameraAttributesPractical.new()
-	dof.dof_blur_far_enabled = true
+	dof.dof_blur_far_enabled = false
 	dof.dof_blur_far_distance = 14.0
 	dof.dof_blur_far_transition = 10.0
-	dof.dof_blur_near_enabled = true
+	dof.dof_blur_near_enabled = false
 	dof.dof_blur_near_distance = 3.0
 	dof.dof_blur_near_transition = 2.0
 	dof.dof_blur_amount = 0.07
@@ -942,9 +949,7 @@ func _shoot() -> void:
 	var moving := Vector2(velocity.x, velocity.z).length() > 0.3
 	var jitter := guns.spread(moving, aiming)
 	var aim_dir := (-cam.global_transform.basis.z + Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)) * jitter).normalized()
-	# the muzzle climbs: the camera kicks up and a little to one side
-	arm.rotation.x = clampf(arm.rotation.x + (w.kick as float), -1.2, 0.5)
-	pivot.rotation.y += randf_range(-0.35, 0.35) * (w.kick as float)
+	_kick_camera(w)
 	# people are hit by body part (scripts/hit_zones.gd), not by their round collision capsule:
 	# the solid ray looks past them, then the bullet stops at the first arm, leg, head or body on its line
 	var query := PhysicsRayQueryParameters3D.create(from, from + aim_dir * reach, 0xFFFFFFFF & ~16)
@@ -984,6 +989,35 @@ func _weapon_actions(_delta: float) -> void:
 		_switch_weapon(1 if _just("next_weapon") else -1)
 	if aiming and (Input.is_action_pressed("shoot") if guns.current().auto else _just("shoot")):
 		_shoot()
+
+
+func _kick_camera(w: Dictionary) -> void:
+	## The muzzle climbs: the first shot only a little, a long burst more, wandering to one side.
+	## The climb eases in (_recoil_camera) rather than jumping, and most of it settles back afterwards.
+	if _since_shot > 0.3:
+		_burst = 0
+		_drift = randf_range(-0.6, 0.6)
+	_burst += 1
+	_since_shot = 0.0
+	var k: float = w.kick
+	_drift = clampf(_drift + randf_range(-0.45, 0.45), -1.0, 1.0)
+	_recoil += Vector2(k * randf_range(0.85, 1.15) * (0.7 + 0.08 * minf(_burst, 8)), k * 0.45 * (_drift + randf_range(-0.3, 0.3)))
+	_shake = minf(_shake + k * 0.35, 0.03)
+
+
+func _recoil_camera(delta: float) -> void:
+	_since_shot += delta
+	var step := _recoil * minf(1.0, delta * 28.0)
+	_recoil -= step
+	arm.rotation.x = clampf(arm.rotation.x + step.x, -1.2, 0.5)
+	pivot.rotation.y += step.y
+	_recoil_back += step.x
+	if _since_shot > 0.12 and _recoil_back > 0.0:      # trigger let go: the aim drifts most of the way back
+		var back := _recoil_back * minf(1.0, delta * 8.0)
+		_recoil_back -= back
+		arm.rotation.x = clampf(arm.rotation.x - back * 0.85, -1.2, 0.5)
+	_shake = move_toward(_shake, 0.0, delta * 0.25)
+	(arm.get_node("Camera") as Camera3D).rotation.z = sin(Time.get_ticks_msec() * 0.07) * _shake
 
 
 func _reload() -> void:
@@ -1038,19 +1072,28 @@ func _switch_weapon(step: int) -> void:
 
 
 func _spawn_tracer(from: Vector3, to: Vector3) -> void:
+	## the bullet's streak: a thin bright line, about a metre long, racing out at 450 m/s
+	var dist := from.distance_to(to)
+	if dist < 0.3:
+		return
 	var m := MeshInstance3D.new()
-	var s := SphereMesh.new()
-	s.radius = 0.04
-	s.height = 0.08
+	var s := BoxMesh.new()
+	var length := minf(1.2, dist)
+	s.size = Vector3(0.018, 0.018, length)
 	m.mesh = s
+	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Color(1, 0.9, 0.3)
+	mat.albedo_color = Color(1, 0.92, 0.55)
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	m.material_override = mat
 	get_parent().add_child(m)
-	m.global_position = from
+	var dir := (to - from) / dist
+	var up := Vector3.UP if absf(dir.y) < 0.99 else Vector3.RIGHT
+	var start := from + dir * length * 0.5            # its tail leaves the muzzle, its head reaches the hit
+	var stop := to - dir * length * 0.5
+	m.global_transform = Transform3D(Basis.looking_at(dir, up), start)
 	var tw := m.create_tween()
-	tw.tween_property(m, "global_position", to, clampf(from.distance_to(to) / 80.0, 0.03, 0.6))
+	tw.tween_property(m, "global_position", stop, maxf(dist / 450.0, 0.016))
 	tw.tween_callback(m.queue_free)
 
 
@@ -1304,7 +1347,8 @@ func _after_animation() -> void:
 
 
 func _process(delta: float) -> void:
-	guns.tick(delta, gun.visible)            # cooldown, reload, the left hand on a long gun
+	guns.tick(delta, gun.visible)            # cooldown, reload, the left hand on a long gun, the gun's recoil
+	_recoil_camera(delta)
 	gun_menu.refresh(guns, vehicle == null and not menu.visible and not (big_map.visible and big_map.texture != null))
 	# health creeps back after a quiet spell; the bar's pale trail and the red edges catch up
 	_since_hurt += delta
@@ -1718,6 +1762,8 @@ func _input(event: InputEvent) -> void:
 		sens *= minf(1.0, (arm.get_node("Camera") as Camera3D).fov / 30.0)   # and finer still through a scope
 		pivot.rotation.y -= event.relative.x * sens
 		arm.rotation.x = clampf(arm.rotation.x - event.relative.y * sens, -1.2, 0.5)
+		if event.relative.y > 0.0:          # pulling down against the climb: less to settle back afterwards
+			_recoil_back = maxf(0.0, _recoil_back - event.relative.y * sens)
 	## while a control is waiting to be re-bound, the next key or mouse button becomes its binding
 	if rebinding == "":
 		return

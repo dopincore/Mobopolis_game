@@ -110,11 +110,15 @@ corner shows the gun in hand and its rounds. Each one has its own rate of fire, 
 | Gun | Fire | Rounds | Damage | Notes |
 |---|---|---|---|---|
 | Pistol | one shot per press | 12 | x1.0 | the hand-built pistol above |
-| SMG | automatic, 12 / s | 30 | x0.6 | wide spread, short reach |
-| Rifle | automatic, 8 / s | 30 | x1.1 | tighter lens while aiming |
-| Sniper | one shot, slow | 5 | x3.5 | scope view when fully aimed, 250 m reach |
+| SMG | automatic, 15 / s | 30 | x0.6 | wide spread, short reach |
+| Rifle | automatic, 11 / s | 30 | x1.1 | tighter lens while aiming |
+| Sniper | one shot, 1.2 / s | 5 | x3.5 | scope view when fully aimed, 250 m reach |
 
 R while aiming reloads (the magazine drops out and a new one goes in); an empty gun reloads by itself.
+Recoil: each shot snaps the gun back into the shoulder (the pistol into the wrist) and flips the muzzle up on a stiff
+spring that settles with a small bounce, and the hands follow it. The camera climb eases in over a few frames, grows over a
+long burst and wanders to one side; once the trigger is let go, most of it settles back. Pulling the mouse down during a
+burst counts against the settling. The bullet's streak flies at 450 m/s.
 Long guns sit with the butt in the right shoulder (placed from the body's own `upperarm_r` joint, so they fit any body),
 in a bladed stance, pointing where the camera looks. Both arms reach for the gun by IK (`TwoBoneIK3D`) and
 `scripts/gun_hands.gd` then turns the hands to the gun and closes the fingers: right hand round the grip with the trigger
@@ -174,6 +178,14 @@ atlas follow the game camera and loads ground collision around the player and ev
 player, three cars and props at the Penny Avenue streetcar crossing.
 J travels between eight places, N switches day / night, K cycles the weather. Deep water puts the character back on dry
 ground; a car driven into it dies and B tows it back to the road. The old island is still in `scenes/main.tscn`.
+
+Changes made to the atlas since it was copied:
+- **Loaded piece by piece.** Nothing is read up front any more: every map tile streams in on worker threads when it comes
+  into view, the nearest first, and tiles out of view stay unloaded (`regional_geometry.gd`, up to 4 reads at a time in
+  `atlas_mesh_stream.gd`). Ground collision is read in the background from 160 m out and put in at 54 m; a spawn or a
+  J jump still reads its ground at once, and a tile something stands on never waits.
+- **Sharper image.** The 3D resolution cap is 3.7 megapixels instead of 1.6 (`atlas_render_quality.gd`); it still steps
+  down when the frame rate drops. The player camera's miniature depth-of-field blur is off (`player.gd`).
 
 ## People, the big map, suits, and the rest (latest round)
 

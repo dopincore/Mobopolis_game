@@ -101,10 +101,12 @@ func sync_ground(extra: Array = []) -> void:
 		points.append(q)
 	for a in anchors:
 		points.append(Vector3(a.x, tides.terrain(Vector2(a.x, a.z)) if a.y == 0.0 else a.y, a.z))
+	var standing: Array[Vector3] = []
 	for n in followed:
 		if not is_instance_valid(n):
 			continue
 		points.append(n.global_position)
+		standing.append(n.global_position)
 		var v := Vector3.ZERO
 		if n is RigidBody3D:
 			v = (n as RigidBody3D).linear_velocity
@@ -112,7 +114,9 @@ func sync_ground(extra: Array = []) -> void:
 			v = (n as CharacterBody3D).velocity
 		if v.length() > 4.0:
 			points.append(n.global_position + v * 1.2)
-	geometry.sync_collisions(points)
+	# asked for particular places (a spawn, a jump): their ground is read at once. The regular
+	# refresh reads ahead in the background and only waits under something standing there.
+	geometry.sync_collisions(points, not extra.is_empty(), standing)
 
 
 func ground_at(x: float, z: float) -> Vector3:

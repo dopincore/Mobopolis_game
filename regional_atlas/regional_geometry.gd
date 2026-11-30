@@ -80,10 +80,11 @@ func initialize() -> void:
 		var paths: Array[String] = []
 		for level in 3:
 			paths.append(_mesh_path(entry,level))
-		var coarse := load(paths[2]) as ArrayMesh
-		node.mesh=coarse;node.visible=false;add_child(node)
+		# Nothing is read here: every tile, its coarse level included, streams in when it is wanted,
+		# the nearest first, so the region appears piece by piece around the camera.
+		node.mesh=null;node.visible=false;add_child(node)
 		tiles.append({"entry":entry,"node":node,"box":_box(entry.bounds),"paths":paths,
-			"coarse":coarse,"applied":paths[2]})
+			"coarse":null,"applied":""})
 	var by_cell: Dictionary = {}
 	for item:Dictionary in index.batches:
 		var box := _box(item.bounds)
@@ -154,6 +155,9 @@ func _process(_delta:float) -> void:
 
 func _exit_tree() -> void:
 	stream.finish_reads()
+	for path: String in col_loading:      # pair every background read with a get
+		ResourceLoader.load_threaded_get(path)
+	col_loading.clear()
 
 func update_view(camera:Camera3D,focus:Vector3,span:float,output:Vector2i=Vector2i.ZERO,
 		forecast_span:float=0.,photo:bool=false) -> void:
@@ -183,22 +187,25 @@ func update_view(camera:Camera3D,focus:Vector3,span:float,output:Vector2i=Vector
 	var next_terrain := _lod(ahead_height/pixels,terrain_detail,1.05,5.5)
 	var visible_meshes := {}
 	var ahead_meshes := {}
+	var wanted: Array = []
 	drawn_tiles=0;drawn_instances=0
 	for tile:Dictionary in tiles:
 		var e:Dictionary=tile.entry;var node:MeshInstance3D=tile.node
+		if tile.coarse==null and tile.applied==tile.paths[2] and node.mesh!=null:
+			tile.coarse=node.mesh          # its coarse level has streamed in: keep it, like before
 		var allowed:bool=e.kind!="plan" or planning
 		var show_tile:bool=allowed and _in_view(tile.box,camera,span*.5,ratio,maxf(36.,span*.085))
 		var ground:bool=e.kind=="land" or e.kind=="estuary"
 		if allowed and ortho and not photo and _in_view(tile.box,camera,ahead_height*.5,ratio,maxf(50.,ahead_height*.12)):
 			var next: String = tile.paths[next_terrain if ground else next_detail]
-			if next!=tile.paths[2] and next!=tile.applied:
+			if (next!=tile.paths[2] or tile.coarse==null) and next!=tile.applied:
 				ahead_meshes[next]=true
 		if not show_tile:
 			if node.visible:
 				node.visible=false
 				if tile.applied!=tile.paths[2]:
 					node.mesh=tile.coarse
-					tile.applied=tile.paths[2]
+					tile.applied=tile.paths[2] if tile.coarse!=null else ""
 			continue
 		var level:=terrain_detail if ground else detail
 		if not ortho and e.kind!="base":
@@ -206,12 +213,16 @@ func update_view(camera:Camera3D,focus:Vector3,span:float,output:Vector2i=Vector
 			level=2 if dist>770. else (1 if dist>160. else 0)
 		var path: String = tile.paths[level]
 		if tile.applied!=path:
-			if path==tile.paths[2]:
+			if path==tile.paths[2] and tile.coarse!=null:
 				node.mesh=tile.coarse;tile.applied=path
 			else:
-				visible_meshes[path]=tile
+				wanted.append([(focus-tile.box.get_center()).length(),path,tile])
 		node.visible=true
 		drawn_tiles+=1
+	# the stream reads the last entries first: put the nearest tiles last
+	wanted.sort_custom(func(a,b): return a[0]>b[0])
+	for w in wanted:
+		visible_meshes[w[1]]=w[2]
 	stream.schedule(visible_meshes,ahead_meshes)
 	var margin:=maxf(28.,span*.085)
 	for sector: Dictionary in sectors:
@@ -236,18 +247,49 @@ func update_view(camera:Camera3D,focus:Vector3,span:float,output:Vector2i=Vector
 				group.detail=level
 			drawn_instances+=int(group.count)
 
-func sync_collisions(points:Array[Vector3]) -> void:
+var col_cache: Dictionary = {}     # collision shapes already read, by path
+var col_loading: Dictionary = {}   # collision shapes being read on a worker thread
+
+func _collision(path:String, now:bool) -> Shape3D:
+	## The tile's collision shape: from the cache, from a finished background read, or, when it is
+	## needed now, read here (waiting for a background read that is still going).
+	if col_cache.has(path):return col_cache[path]
+	if col_loading.has(path):
+		if not now and ResourceLoader.load_threaded_get_status(path)==ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			return null
+		col_loading.erase(path)
+		col_cache[path]=ResourceLoader.load_threaded_get(path)
+		return col_cache[path]
+	if now:
+		col_cache[path]=load(path);return col_cache[path]
+	if ResourceLoader.load_threaded_request(path)==OK:col_loading[path]=true
+	return null
+
+func sync_collisions(points:Array[Vector3], immediate:=true, standing:Array[Vector3]=[]) -> void:
+	## Ground, kerbs and bridges within 54 m of every point. Immediate (a spawn, a jump to another
+	## place): read at once. Otherwise read in the background from 160 m out and put in when ready;
+	## a tile that something is standing on is never left without its ground.
 	for t:Dictionary in tiles:
 		var e:Dictionary=t.entry
 		if not e.has("collision"):continue
-		var box:AABB=t.box;var wanted:=false
+		var box:AABB=t.box;var wanted:=false;var early:=false;var now:=immediate
 		for pt in points:
-			if box.grow(54.).has_point(pt):wanted=true;break
+			if box.grow(54.).has_point(pt):wanted=true
+			if box.grow(160.).has_point(pt):early=true
+		for pt in standing:
+			if box.grow(6.).has_point(pt):now=true;break
+		var path:String=PATH+e.key+"_collision.res"
 		if wanted and not bodies.has(e.key):
-			var b:=StaticBody3D.new();var col:=CollisionShape3D.new();col.shape=load(PATH+e.key+"_collision.res")
-			b.add_child(col);add_child(b);bodies[e.key]=b
+			var shape:=_collision(path,now)
+			if shape!=null:
+				var b:=StaticBody3D.new();var col:=CollisionShape3D.new();col.shape=shape
+				b.add_child(col);add_child(b);bodies[e.key]=b
 		elif not wanted and bodies.has(e.key):
 			bodies[e.key].queue_free();bodies.erase(e.key)
+		if early and not wanted:
+			_collision(path,false)              # start reading it before it is needed
+		elif not early and col_cache.has(path):
+			col_cache.erase(path)               # far away again: let it go
 	var used:Dictionary={}
 	for batch:Dictionary in batches:
 		var e:Dictionary=batch.entry;var box:AABB=batch.box

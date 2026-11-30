@@ -12,7 +12,8 @@ extends RefCounted
 ## rate    shots per second         power    times the body-part damage in scripts/hit_zones.gd
 ## mag     rounds per magazine      reload   seconds to reload
 ## spread  random aim error         kick     camera climb per shot (radians)
-## back    how far the gun jumps back in the hand (m)   fov  camera lens while aiming
+## back    how far the gun jumps back in the hand (m)   rise  how far its muzzle flips up (radians)
+## fov     camera lens while aiming
 ## reach   how far a bullet goes (m)                    scope  a scope view when fully aimed
 ## Long guns only (they sit in the shoulder and point where the camera looks; both hands reach for
 ## them by IK, scripts/gun_hands.gd closes the hands):
@@ -20,16 +21,16 @@ extends RefCounted
 ## turn    the body turns this far to the right of the aim (a bladed stance), so the left hand reaches
 ## left    how the left hand holds: "mag" (round the magazine) or "under" (under the fore-end)
 const LIST := [
-	{ "name": "Pistol", "scene": "res://assets/pistol.glb", "size": 1.12, "auto": false, "rate": 5.0, "power": 1.0,
-		"mag": 12, "reload": 1.3, "spread": 0.006, "kick": 0.025, "back": 0.02, "fov": 30.0, "reach": 60.0, "flash": 1.0 },
-	{ "name": "SMG", "scene": "res://assets/weapons/smg.glb", "size": 1.0, "auto": true, "rate": 12.0, "power": 0.6,
-		"mag": 30, "reload": 1.6, "spread": 0.022, "kick": 0.012, "back": 0.018, "fov": 30.0, "reach": 45.0, "flash": 1.3,
+	{ "name": "Pistol", "scene": "res://assets/pistol.glb", "size": 1.12, "auto": false, "rate": 7.0, "power": 1.0,
+		"mag": 12, "reload": 1.3, "spread": 0.006, "kick": 0.028, "back": 0.022, "rise": 0.2, "fov": 30.0, "reach": 60.0, "flash": 1.0 },
+	{ "name": "SMG", "scene": "res://assets/weapons/smg.glb", "size": 1.0, "auto": true, "rate": 15.0, "power": 0.6,
+		"mag": 30, "reload": 1.6, "spread": 0.022, "kick": 0.006, "back": 0.016, "rise": 0.05, "fov": 30.0, "reach": 45.0, "flash": 1.3,
 		"pocket": Vector3(0.03, -0.03, 0.08), "turn": -0.5, "left": "mag" },
-	{ "name": "Rifle", "scene": "res://assets/weapons/rifle.glb", "size": 1.0, "auto": true, "rate": 8.0, "power": 1.1,
-		"mag": 30, "reload": 2.0, "spread": 0.01, "kick": 0.02, "back": 0.025, "fov": 24.0, "reach": 90.0, "flash": 1.6,
+	{ "name": "Rifle", "scene": "res://assets/weapons/rifle.glb", "size": 1.0, "auto": true, "rate": 11.0, "power": 1.1,
+		"mag": 30, "reload": 2.0, "spread": 0.01, "kick": 0.01, "back": 0.022, "rise": 0.06, "fov": 24.0, "reach": 90.0, "flash": 1.6,
 		"pocket": Vector3(0.03, -0.03, 0.08), "turn": -0.65, "left": "under" },
-	{ "name": "Sniper", "scene": "res://assets/weapons/sniper.glb", "size": 1.0, "auto": false, "rate": 0.8, "power": 3.5,
-		"mag": 5, "reload": 2.4, "spread": 0.0, "kick": 0.07, "back": 0.05, "fov": 7.0, "reach": 250.0, "flash": 2.0,
+	{ "name": "Sniper", "scene": "res://assets/weapons/sniper.glb", "size": 1.0, "auto": false, "rate": 1.2, "power": 3.5,
+		"mag": 5, "reload": 2.4, "spread": 0.0, "kick": 0.06, "back": 0.045, "rise": 0.12, "fov": 7.0, "reach": 250.0, "flash": 2.0,
 		"scope": true, "pocket": Vector3(0.03, -0.03, 0.08), "turn": -0.65, "left": "under" },
 ]
 const GunHands := preload("res://scripts/gun_hands.gd")
@@ -54,7 +55,10 @@ var butt := Vector3.ZERO       # the end of the stock, in gun space
 var eject: Node3D
 var magazine: Node3D
 var _mag_rest := Vector3.ZERO
-var _rest := Vector3.ZERO      # the gun's place in the hand, for the recoil to return to
+var _rest := Transform3D()     # the gun's place in the hand, for the recoil to return to
+var _jolt := 0.0               # the recoil spring: 0 at rest, about 1 at the top of a kick
+var _jolt_v := 0.0
+var _twist := 0.0              # each shot rolls and swings the gun a little differently
 var _gun: Node3D
 var scope_view: ColorRect
 
@@ -76,7 +80,9 @@ func turn() -> float:
 func fit(gun: Node3D, skeleton: Skeleton3D) -> void:
 	## the gun has just been put in the hand: find its parts and give the left hand something to hold
 	_gun = gun
-	_rest = gun.position
+	_rest = gun.transform
+	_jolt = 0.0
+	_jolt_v = 0.0
 	eject = gun.find_child("Eject", true, false)
 	magazine = gun.find_child("Magazine", true, false)
 	if magazine != null:
@@ -148,7 +154,7 @@ func _marker(parent: Node3D, marker_name: String, at: Vector3) -> Marker3D:
 
 
 func tick(delta: float, shown: bool) -> void:
-	cool = maxf(cool - delta, 0.0)
+	cool = maxf(cool - delta, -0.03)       # a little carried over, so frames don't slow an automatic down
 	if reloading > 0.0:
 		reloading -= delta
 		if reloading <= 0.0:
@@ -157,6 +163,7 @@ func tick(delta: float, shown: bool) -> void:
 	for m in [ik, hands]:          # the hands take the gun while it is out, and let go when it is put away
 		if is_instance_valid(m):
 			m.influence = move_toward(m.influence, 1.0 if shown else 0.0, delta * 7.0)
+	_spring(delta)
 
 
 func can_fire() -> bool:
@@ -165,14 +172,28 @@ func can_fire() -> bool:
 
 func fired() -> void:
 	ammo[index] -= 1
-	cool = 1.0 / (current().rate as float)
-	if _gun == null:
+	cool = maxf(cool, 0.0) + 1.0 / (current().rate as float)
+	# the gun snaps back and flips up in a few hundredths of a second, then springs home (see _spring)
+	_jolt_v += 55.0
+	_twist = randf_range(-1.0, 1.0)
+
+
+func _spring(delta: float) -> void:
+	## a stiff, slightly bouncy spring: back into the shoulder (or the wrist), muzzle up, a little roll,
+	## and a small overshoot forward as it settles. The hands follow, their IK targets are on the gun.
+	for i in 2:
+		var dt := delta * 0.5
+		_jolt_v += (-784.0 * _jolt - 31.0 * _jolt_v) * dt
+		_jolt = minf(_jolt + _jolt_v * dt, 1.5)
+	if not is_instance_valid(_gun):
 		return
-	# the gun jumps back along the barrel and settles again
-	var back := -_gun.transform.basis.z.normalized() * (current().back as float)
-	var tw := _gun.create_tween()
-	tw.tween_property(_gun, "position", _rest + back, 0.03)
-	tw.tween_property(_gun, "position", _rest, minf(0.12, cool * 0.8))
+	var w := current()
+	var pivot := butt if w.has("pocket") else Vector3.ZERO      # a long gun turns about the stock
+	var turn := Basis(Vector3.RIGHT, -(w.rise as float) * _jolt) * Basis(Vector3.UP, 0.25 * (w.rise as float) * _twist * _jolt) \
+		* Basis(Vector3.BACK, 0.12 * _twist * _jolt)
+	var kick := Transform3D(Basis(), Vector3(0, 0, -(w.back as float) * _jolt)) \
+		* Transform3D(Basis(), pivot) * Transform3D(turn, Vector3.ZERO) * Transform3D(Basis(), -pivot)
+	_gun.transform = _rest * kick
 
 
 func start_reload() -> bool:

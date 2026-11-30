@@ -2,7 +2,7 @@ extends RefCounted
 ## The live 3D image gets a frame budget. HUD and photograph viewports retain
 ## their own resolution. Slow streaming frames never drive the resolution controller.
 const Climate := preload("regional_climate.gd")
-const PIXEL_BUDGET := 1600.0 * 1000.0
+const PIXEL_BUDGET := 3700.0 * 1000.0   # ~2560 x 1440 before the frame-rate steps below (was 1.6 M: too soft)
 const LEVELS := [1.0, .86, .74, .63]
 
 var climate: Climate
