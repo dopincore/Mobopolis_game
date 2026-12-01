@@ -21,6 +21,10 @@ later. Each surface answers that differently:
 
 Every surface gets TAKES different takes so steps never repeat exactly (scripts/footsteps.gd also varies the
 pitch and level of each one).
+
+The shoes are soft rubber soles: the heel's tick is lower and quieter (SOLE_PITCH, SOLE_TICK), there is less
+grit (GRIT), every step swells in over a few milliseconds instead of starting with a click (ATTACK) and the top
+is rolled off (SOFT_HZ), so the steps sit quietly under the street instead of clicking over it.
 """
 import math, os, random, sys
 
@@ -30,6 +34,11 @@ from make_gun_sounds import RATE, bandpass, lowpass, normalise, save   # the sam
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "sounds", "steps")
 TAKES = 4
 TOE = 0.082           # seconds from the heel strike to the ball of the foot
+SOLE_PITCH = 0.7      # the heel's tick, lower than a hard leather heel...
+SOLE_TICK = 0.5       # ...and quieter
+GRIT = 0.6            # how much of the grit, crumbs and blades under the sole is heard
+ATTACK = 0.004        # s each step takes to swell in: no click at the start
+SOFT_HZ = 3500        # the top is rolled off above this (two gentle low-pass stages)
 
 
 def thud(out, at, hz, decay, gain):
@@ -48,9 +57,10 @@ def tick(out, at, hz, q, decay, gain, rnd):
     m = min(len(out) - start, int(decay * 10 * RATE))
     if m <= 0:
         return
-    burst = bandpass([rnd.uniform(-1, 1) * math.exp(-k / RATE / decay) for k in range(m)], hz, q)
+    burst = bandpass([rnd.uniform(-1, 1) * (1 - math.exp(-k / RATE / 0.0015)) * math.exp(-k / RATE / decay)
+                      for k in range(m)], hz * SOLE_PITCH, q)
     for k in range(m):
-        out[start + k] += burst[k] * gain * 4.0
+        out[start + k] += burst[k] * gain * SOLE_TICK * 4.0
 
 
 def grains(out, at, length, rate, lo, hi, decay, gain, rnd, shape=lambda x: 1.0 - x):
@@ -63,7 +73,7 @@ def grains(out, at, length, rate, lo, hi, decay, gain, rnd, shape=lambda x: 1.0 
         x = rnd.random()
         t0 = start + int(x * length * RATE)
         hz = math.exp(rnd.uniform(math.log(lo), math.log(hi)))
-        g = gain * shape(x) * rnd.uniform(0.3, 1.0)
+        g = gain * GRIT * shape(x) * rnd.uniform(0.3, 1.0)
         w = 2 * math.pi * hz / RATE
         for k in range(min(ring, len(out) - t0)):
             out[t0 + k] += math.sin(w * k) * g * math.exp(-k / RATE / decay)
@@ -235,6 +245,9 @@ def step(make, length, level, seed):
     rnd = random.Random(seed)
     out = [0.0] * int(length * RATE)
     make(out, rnd, rnd.uniform(0.94, 1.06))     # each foot, shoe and step a little different
+    out = lowpass(lowpass(out, SOFT_HZ), SOFT_HZ)   # soft soles: the top rolled off
+    for k in range(min(len(out), int(ATTACK * 3 * RATE))):
+        out[k] *= 1 - math.exp(-k / RATE / ATTACK)  # swells in rather than clicking
     return normalise(out, level)
 
 

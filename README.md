@@ -87,13 +87,34 @@ the rebuilt clips into `assets/character_*.glb` without touching anything else:
     Blender -b source/character_male.blend -P tools/relax_stance.py -- save export=/tmp/clips_male.glb
     python3 tools/splice_clips.py /tmp/clips_male.glb assets/character_male.glb --check Sprint_Loop
 
+## Running momentum
+
+Done the way big third-person games do it (`scripts/run_inertia.gd`): the controls stay responsive and
+the weight shows in the body, not in a stiff turning circle.
+
+- **Velocity** follows a critically damped spring toward where the keys point (soft at a run, snappy
+  at walking pace): about 0.5 s from standing to full run, about 1 m of slide letting go, never springing back.
+  Turning back goes straight through a stop (about 0.5 m) and is at full speed the other way in about 0.6 s.
+- **Facing** is its own spring: the body swings round (90° in about 0.3 s) instead of snapping.
+- **The body answers the acceleration**, on top of the animation clip: the spine bends forward setting
+  off and back braking, the whole body banks into a curve, and the head stays level and looks into the
+  turn before the body follows.
+- The clip follows the real speed: the first steps and the end of a stop are walked.
+- Crouch, prone and the dive keep their plain constant acceleration; in the air momentum is kept and
+  the keys steer only a little.
+
+Tuning: the constants at the top of `scripts/run_inertia.gd` (`RUN_HALFLIFE`, `FACE_RUN_HALFLIFE`,
+`SPINE_*`, `BANK_*`, `LOOK_*`). Tests: `godot --headless --path . -s tests/unit/movement/movement_run_inertia_test.gd`.
+
 ## Footsteps
 
 Each time one of the player's feet comes down it makes a sound, chosen by what it lands on (`scripts/footsteps.gd`).
 The steps come from the feet themselves, not from timings per clip: a foot that has lifted and come back down to the
 ground plays a step as it stops, so walking, running, crouching, the aiming walk and any change of speed stay in time.
-A landing from a jump or a fall plays both feet at once, louder and deeper the harder it was. Running is louder,
-crouching quieter; in a car, lying down, crawling or diving there are no steps.
+A landing from a jump or a fall plays both feet at once, louder and deeper the harder it was. Running is a little
+louder, crouching quieter; in a car, lying down, crawling or diving there are no steps. The steps are kept quiet and
+soft (rubber soles, the top rolled off, about -23 dB): heard under the street, not over it. `LEVEL` in
+`scripts/footsteps.gd` sets each ground's level.
 
 | Ground | Where | Sound |
 |---|---|---|
@@ -205,6 +226,88 @@ down, and a four-tick crosshair closes in (wider while walking or firing) and tu
 `tools/slim_forearms.py` makes the forearms of all three bodies 30 % narrower (skin and every sleeve together, fading
 out at the elbow and wrist). It runs on `assets/character_*.glb` and, inside Blender, on `source/character_*.blend`, and
 marks each file so a second run changes nothing.
+
+`tools/slim_chest.py` makes the chest of `assets/character_male_bare.glb` smaller: 35 % of the pectorals' depth beyond
+the rib cage goes (front depth 14.3 -> 11.6 cm), fading out toward the collar bones, lower ribs and armpits; arm vertices
+are left alone. Run it again after `tools/build_bare.py` rebuilds the file (it marks the file, so a second run changes
+nothing).
+
+## Motion matching
+
+The player's running (starts, stops, curves, turning back) is posed from motion capture of a real person through
+motion matching ([godot-motion-matching](https://github.com/GuilhermeGSousa/godot-motion-matching), MIT, built
+for macOS arm64 in `addons/motion_matching/`, see its BUILD.txt). Walking, crouch, prone, aiming, punches, jumps, cars,
+idles and emotes keep the game's own clips; it fades in when running starts (Shift) and out 0.6 s after a stop.
+
+- `scripts/mm_driver.gd` (on the player): an invisible "ghost" runs the matching where the player is, at the player's
+  speed; the player's bones turn to its pose (each bone's change from rest, so every body keeps its build) and the body
+  faces as it does. Feet follow steps and kerbs (`scripts/foot_ik.gd`).
+- Running: 5.4 m/s, the speed of the Mixamo run cycle (`TOP_SPEED` in `scripts/mm_rig.gd`).
+- Data: 17 O3DE takes (walk, jog, run to about 4 m/s, turns, stops) plus Mixamo `Running` (5.4 m/s), `Jogging`,
+  `Run To Stop`, `Running Turn 180` and the running curves `Run Arc Left` (68°/s) and `Running Right Turn` (47°/s), each
+  also mirrored for the other side, from `assets/mocap_src/mixamo/` (downloaded as FBX Binary, 30 fps, no keyframe reduction, not
+  "In Place"), retargeted by `tools/retarget_mixamo.gd` (root motion taken from the hips, smoothed). The pose database
+  samples 30 poses a second and weighs the path ahead 3x the leg pose, so the short run cycle is found at full speed.
+- Test ground: `scenes/mm_test.tscn`, also in the Run list (`tools/cursor/launch.json`, "Play Motion Test"). You play
+  Mixamo's X Bot: our character runs the motion matching out of sight, on the downloaded Mixamo clips alone, and the
+  robot wears its motion (`scripts/pose_mirror.gd`). Controls and what happens by itself are listed at the top of
+  `scripts/mm_test.gd`: walk, run, back up (S from a standstill), crouch (C), crawl (Z), slide (C at a run), jump
+  (Space), stairs up and down, falling and landing, idle changes; 1-0 with [ ] play any downloaded clip as it came.
+- Each situation has its own pose database (`SITUATION_LIBRARIES` in `scripts/mm_rig.gd`: flat ground, stairs up,
+  stairs down, crouched, crawling), so a stair step is never matched on flat ground. `tools/retarget_mixamo.gd` has one
+  line per clip (`CLIPS`: loop, mirror, chain, climb, prone, still, keep).
+- The robot never backs up: the opposite way turns it round (`Walking Turn 180`, `Running Turn 180`). One-off clips
+  (turns, starts, stops) are written with two seconds of the cycle they lead into joined on (`then` in `CLIPS`): a clip
+  that simply ends is held on its last frame by the plugin and the body is dragged along frozen.
+- Crouched (`Sneak Walk`, `Crouching Idle`) and crawling are not matched: their one clip for moving and one for staying put are played in a loop and
+  cross-faded with the matching (`STATE_CLIPS` in `scripts/mm_test.gd`).
+- A standing start to the side or the back first turns on the spot, by rule: `Right Turn` (or its mirror) from 50
+  degrees off, `back Turn` from 135; the clip is played whole and what the keys ask beyond its own angle is spread
+  over it (`TURNS` in `scripts/mm_test.gd`). Then `Start Walking` or `Idle To Sprint`.
+- More moves played whole by rule from a standstill (`ACTS` in `scripts/mm_test.gd`): sitting down (`Standing To
+  Crouched`), standing up (`Crouch To Stand`), and with Shift and a side key the turn into a run (`Turn To Running`,
+  mirrored for the left), which travels exactly as its clip does.
+- Stairs have a clip for each gait, each way: without Shift `Walking Up The Stairs` and `Walking Down Stairs` (the
+  folder's "Descending Stairs copy") at 0.5 m/s; with it `Running Up Stairs` at 1 m/s and `Descending Stairs` (a run
+  down, 2.5 steps a second) at 1.1 m/s (`stairs_walk_library`, `stairs_walk_down_library`, `stairs_library`,
+  `stairs_down_library`).
+- On the stairs the body goes straight: a stair-step clip's root runs dead straight and faces the way it goes (it
+  used to sway with the hips, and the body crabbed sideways down the stairs), and a step down ahead keeps it on the
+  stairs' clip between two steps (walking down slowly, the flat walk cut in on every other step).
+- Stairs are seen coming: a step within a stride ahead switches to the stairs' clip, and at speed stairs (or a top's
+  edge) up to 0.9 s ahead slow the body to a walk first (`LOOK_AHEAD`, `LOOK_AHEAD_TIME`, `STAIRS_APPROACH_SPEED` in
+  `scripts/mm_test.gd`). Running at them it used to hit the first step at full speed, run up half the flight with the
+  flat run's legs, sunk half a metre into the steps, and only then stop dead to the stairs' pace.
+- The turn-back clips carry on into only 0.8 s of walking or running: matched in the middle of a straight walk, a
+  switch into a clip whose root had turned half round threw the body sideways for a moment.
+- Walking and running are matched in separate databases (`walk_library`, `run_library`), so a walk no longer dips into
+  the run's clips for a fraction of a second.
+- Walking curves have their own clip (`Walking Left Turn`, 30 degrees a second, also mirrored).
+- Steering: the heading swings round to the keys at 150 degrees a second at a run (180 at a walk), so a sharp turn is a
+  curve and the body does not slide sideways; past 135 degrees it is a turn on the spot instead.
+- Knees: the foot IK bends a knee the way the clip does, drawn toward straight ahead, leaves a swinging leg alone and
+  lets a locked foot go 0.18 m from the clip. Before, knees swung up to 120 degrees outward at a run; now at most 30
+  in every situation measured, as in the clips themselves.
+- One-off moves played as they came (jump, slide, landing) no longer cut: while one plays at a run the motion matching
+  keeps running along underneath, and when it ends the robot eases from the clip's last pose into it over 0.25 s
+  (`fade_in` in `scripts/pose_mirror.gd`).
+- Feet do not skate: `scripts/foot_ik.gd` locks the ball of a foot where it comes down (low and nearly still) until the
+  clip lifts it, and the body travels mostly at the clip's own pace while that agrees with the keys (`ROOT_MOTION_HIGH`
+  in `scripts/mm_test.gd`). Planted feet moved 1 to 4 m/s over the ground before, 0.0 to 0.25 m/s now.
+- Not in the matching, played as they came: jumps, slide, falling, landing, crouch-to-sprint, the two other idles.
+  Unused: `Jogging` (too close to the walk), the strafes, `Walking (1)`, `Jump`, `Knocked Out`, `Body Block`.
+- Run cycles are written as long clips of repeated strides, not looping clips: the plugin read each loop's jump back to
+  the start as a step backward (the body was pulled back 1.4 m every 0.63 s at a run).
+
+- Data: 17 locomotion takes (about 21 min) from the plugin's demo (O3DE motion capture), retargeted onto our skeleton by
+  `tools/retarget_mocap.gd` into `assets/mocap/` (posture, trunk alignment and finger opening are set at the top of it).
+- Pose database: `tools/bake_motion_matching.gd` -> `assets/mocap/mocap_library.tres`. Settings: `scripts/mm_rig.gd`.
+- Stairs: `scripts/mm_stairs.gd` lifts the capsule onto steps without losing speed; `scripts/foot_ik.gd` puts each foot
+  on its own step and smooths the body's height.
+
+      godot --headless --path . -s tools/retarget_mocap.gd -- <demo>/animation/animations
+      godot --headless --path . -s tools/retarget_mixamo.gd
+      godot --headless --path . -s tools/bake_motion_matching.gd
 
 ## Changing the controls
 

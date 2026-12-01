@@ -7,6 +7,8 @@ const ROAD := 30.0          # the ring road runs this far from the middle
 const ROAD_W := 7.0
 const CAR_POS := Vector3(-7.0, 0, 6.5)
 const HOUSE_POS := Vector3(7.5, 0, 8.6)
+const TEST_NPC_POS := Vector3(2.5, 0, -4.0)   # the unkillable bystander, a few steps ahead of the start
+const Npc := preload("res://scripts/npc.gd")
 var rng := RandomNumberGenerator.new()
 
 func _ready() -> void:
@@ -24,6 +26,30 @@ func _ready() -> void:
 		_spawn_pickup(Vector3(rng.randf_range(-9, 9), 0.45, rng.randf_range(-9, 9)))
 	for i in 5:
 		_spawn_target(Vector3(-4 + i * 2.0, 0.4, -9.5))
+	_spawn_test_npc(TEST_NPC_POS)
+
+
+func _spawn_test_npc(at: Vector3) -> CharacterBody3D:
+	## A bystander with endless health, for trying punches, bullets, cars and blasts on:
+	## every hit knocks it about as usual, but it always gets up and stays near the middle.
+	var n := CharacterBody3D.new()
+	n.set_script(Npc)
+	n.name = "TestNpc"
+	add_child(n)
+	n.global_position = at + Vector3(0, 0.05, 0)
+	n.setup(11)
+	n.immortal = true
+	n.home = at
+	n.leash = 10.0
+	var tag := Label3D.new()
+	tag.text = "∞"
+	tag.font_size = 48
+	tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	tag.no_depth_test = true
+	tag.modulate = Color(1.0, 0.85, 0.3)
+	tag.position.y = 2.2
+	n.add_child(tag)
+	return n
 
 
 func _mat(color: Color, rough := 1.0) -> StandardMaterial3D:

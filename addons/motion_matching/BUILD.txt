@@ -1,0 +1,1 @@
+Built from https://github.com/GuilhermeGSousa/godot-motion-matching @ 96805e3 (macOS arm64, template_debug) with mobopolis_bake_with.patch applied (adds MMAnimationLibrary.bake_with for headless baking).

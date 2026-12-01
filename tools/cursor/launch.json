@@ -11,6 +11,28 @@
       "debug_paths": false,
       "debug_navigation": false,
       "additional_options": ""
+    },
+    {
+      "name": "Play Test Island (main.tscn)",
+      "type": "godot",
+      "request": "launch",
+      "project": "${workspaceFolder}",
+      "scene": "res://scenes/main.tscn",
+      "debug_collisions": false,
+      "debug_paths": false,
+      "debug_navigation": false,
+      "additional_options": ""
+    },
+    {
+      "name": "Play Motion Test (mm_test.tscn: robot, all moves)",
+      "type": "godot",
+      "request": "launch",
+      "project": "${workspaceFolder}",
+      "scene": "res://scenes/mm_test.tscn",
+      "debug_collisions": false,
+      "debug_paths": false,
+      "debug_navigation": false,
+      "additional_options": ""
     }
   ]
 }

@@ -1,0 +1,35 @@
+diff --git a/src/mm_animation_library.cpp b/src/mm_animation_library.cpp
+index 6413f47..fae052b 100644
+--- a/src/mm_animation_library.cpp
++++ b/src/mm_animation_library.cpp
+@@ -351,7 +351,17 @@ MMQueryOutput MMAnimationLibrary::_search_kd_tree(const PackedFloat32Array& p_qu
+     return result;
+ }
+ 
++void MMAnimationLibrary::bake_with(Node* p_character, Node* p_mixer, Node* p_skeleton) {
++    const MMCharacter* character = Object::cast_to<MMCharacter>(p_character);
++    const AnimationMixer* mixer = Object::cast_to<AnimationMixer>(p_mixer);
++    const Skeleton3D* skeleton = Object::cast_to<Skeleton3D>(p_skeleton);
++    ERR_FAIL_NULL(mixer);
++    ERR_FAIL_NULL(skeleton);
++    bake_data(character, mixer, skeleton);
++}
++
+ void MMAnimationLibrary::_bind_methods() {
++    ClassDB::bind_method(D_METHOD("bake_with", "character", "mixer", "skeleton"), &MMAnimationLibrary::bake_with);
+     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::ARRAY, features, PROPERTY_HINT_TYPE_STRING, UtilityFunctions::str(Variant::OBJECT) + '/' + UtilityFunctions::str(Variant::BASIS) + ":MMFeature");
+     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::FLOAT, sampling_rate);
+     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::BOOL, include_cost_results);
+diff --git a/src/mm_animation_library.h b/src/mm_animation_library.h
+index 1b69baa..0e5d594 100644
+--- a/src/mm_animation_library.h
++++ b/src/mm_animation_library.h
+@@ -23,6 +23,8 @@ class MMAnimationLibrary : public AnimationLibrary {
+ 
+ public:
+     void bake_data(const MMCharacter* p_character, const AnimationMixer* p_player, const Skeleton3D* p_skeleton);
++    // Mobopolis patch: bake from a script (headless), same as the editor's Bake button.
++    void bake_with(Node* p_character, Node* p_mixer, Node* p_skeleton);
+     MMQueryOutput query(const MMQueryInput& p_query_input);
+     int64_t get_dim_count() const;
+     // Length of the part of p_animation that goes into the database (see end_margin).

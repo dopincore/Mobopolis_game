@@ -21,10 +21,8 @@ const CRAWL_SPEED := 0.8
 const DIVE_TIME := 0.55
 ## Ground speed each locomotion clip was animated for; playback is scaled to the
 ## real speed so the feet do not slide.
-const ANIM_SPEED := { "Walk": 1.0, "Aim_Walk": 1.0, "Sprint": 3.7, "Crouch_Fwd": 0.78, "Crouch_Aim_Fwd": 0.78, "Prone_Crawl": 0.8 }
+const ANIM_SPEED := { "Walk": 1.0, "Aim_Walk": 1.0, "Sprint": 5.4, "Crouch_Fwd": 0.78, "Crouch_Aim_Fwd": 0.78, "Prone_Crawl": 0.8 }
 const JUMP_VELOCITY := 4.8
-const ACCEL := 12.0
-const TURN_SPEED := 10.0
 const MOUSE_SENS := 0.003
 const PICKUP_RANGE := 1.6
 const SHOOT_RANGE := 60.0
@@ -59,6 +57,11 @@ var on_target := false
 var dive := 0.0            # seconds left of the run -> prone dive
 var dive_dir := Vector3.ZERO
 var air_time := 0.0
+var _accel := Vector2.ZERO         # ground acceleration, the velocity spring's second state (m/s², x/z)
+var _turn_vel := 0.0               # facing spring's turning speed (rad/s)
+var _look_goal := NAN              # yaw the keys point to this tick (NAN: none)
+var _pose := Vector3.ZERO          # smoothed (spine pitch, body bank, body tip) from RunInertia.lean
+var _look := 0.0                   # smoothed head turn toward where the body is about to go (rad)
 var idle_time := 0.0       # seconds spent standing still (drives the waiting animations)
 var talking := false
 var bubble: Label3D
@@ -94,6 +97,7 @@ var style: Dictionary = STYLE
 var gender := "male"
 var menu: Control
 const PUNCHES := ["Punch_Jab", "Punch_Cross", "Punch_Hook", "Punch_Uppercut"]
+const PUNCH_SPEED := 1.6   # punch clips play this much faster than authored; the hit and the combo timing follow
 ## number key -> emote clip ("Dance" loops until you move)
 const EMOTES := { "1": "Emote_Laugh", "2": "Emote_Wave", "3": "Emote_Cheer", "4": "Yes", "5": "Idle_No",
 	"6": "Emote_Sad", "7": "Emote_Angry", "8": "Emote_Surprise", "9": "Emote_Shrug", "0": "Dance" }
@@ -135,6 +139,9 @@ var model: Node3D
 var anim: AnimationPlayer
 var skeleton: Skeleton3D
 const GUN_AT := Vector3(-0.028, 0.06, 0.035)
+const GUN_TURN := Basis(Vector3.BACK, PI)        # how the pistol sits in hand_r (with Basis.from_euler(-PI/2, 0, 0) before it)
+const PISTOL_TRUE_MAX := 0.6                     # the furthest (rad) the arm is turned to put the barrel on the crosshair
+var _aim_point := Vector3.ZERO                   # where the crosshair is, in the world (from _update_crosshair)
 var gun: Node3D
 var gun_slide: Node3D
 var gun_muzzle: Node3D
@@ -143,6 +150,11 @@ var gun_sound: AudioStreamPlayer3D
 var reload_sound: AudioStreamPlayer3D
 var dry_sound: AudioStreamPlayer3D    # the click of an empty gun
 const Footsteps := preload("res://scripts/footsteps.gd")
+const RunInertia := preload("res://scripts/run_inertia.gd")
+const MMDriver := preload("res://scripts/mm_driver.gd")
+const MMRig := preload("res://scripts/mm_rig.gd")
+var mm: Node                       # motion matching (scripts/mm_driver.gd)
+var _mm_wanted := Vector3.ZERO     # last tick's asked-for ground velocity, for the motion matching
 var footsteps: Footsteps      # the level sets its world (what the ground is made of)
 const Weapons := preload("res://scripts/weapons.gd")
 const GunMenu := preload("res://scripts/gun_menu.gd")
@@ -186,6 +198,8 @@ func set_character(new_gender: String) -> void:
 			showing.append(mi)
 	body_fix.setup(skeleton, showing)                       # measured for this body
 	footsteps.setup(self, skeleton, model)                  # this body's feet
+	if mm != null:
+		mm.attach(skeleton)                                 # motion capture and ground-following feet
 	anim.mixer_applied.connect(_after_animation)
 	_build_gun()
 	current_anim = ""
@@ -201,6 +215,10 @@ func _ready() -> void:
 	footsteps = Footsteps.new()          # a step for each foot coming down, by what it lands on
 	footsteps.name = "Footsteps"
 	add_child(footsteps)
+	mm = MMDriver.new()                  # walking and running posed from motion capture
+	mm.name = "MotionMatching"
+	add_child(mm)
+	mm.setup(self)
 	set_character(gender)
 	# Godot's importer turns "X_Loop" clips into a looping animation named "X".
 	arm.add_excluded_object(get_rid())
@@ -267,7 +285,14 @@ func _physics_process(delta: float) -> void:
 	footsteps.active = is_on_floor() and vehicle == null and not menu.visible and not bailing and not knocked_out \
 		and (auto_on or not scripted) and (stance == Stance.STAND or stance == Stance.CROUCH) and dive <= 0.0
 	footsteps.gait_db = (-7.0 if stance == Stance.CROUCH else 0.0) \
-		+ clampf(Vector2(velocity.x, velocity.z).length() - WALK_SPEED, 0.0, 4.0)
+		+ clampf((Vector2(velocity.x, velocity.z).length() - WALK_SPEED) * 0.5, 0.0, 2.0)
+	# motion matching (scripts/mm_driver.gd) poses running (and its stops and turns); walking and
+	# everything else keep the game's own clips
+	var mm_free := vehicle == null and not scripted and not bailing and not menu.visible and not auto_on \
+		and not knocked_out and health > 0.0 and stance == Stance.STAND and busy <= 0.0 and dive <= 0.0 \
+		and not aiming and not blocking and emote == "" and not talking and air_time < 0.25 \
+		and (Input.is_action_pressed("run") or Vector2(velocity.x, velocity.z).length() > 2.2)   # running only: walking keeps the game's Walk
+	mm.tick(delta, mm_free, _mm_wanted)
 	if menu.visible or vehicle != null or scripted or bailing:      # no sights here: camera back to normal
 		aim_blend = 0.0
 		aim_latched = false
@@ -277,6 +302,14 @@ func _physics_process(delta: float) -> void:
 		if vehicle == null or scripted or menu.visible:
 			(arm.get_node("Camera") as Camera3D).fov = move_toward((arm.get_node("Camera") as Camera3D).fov, 38.0, 40.0 * delta)
 			_speed_look(0.0, 0.0, delta)
+	if menu.visible or vehicle != null or scripted or bailing or auto_on:   # no running momentum or lean outside free movement
+		_accel = Vector2.ZERO
+		_turn_vel = 0.0
+		_look = 0.0
+		if _pose != Vector3.ZERO and vehicle == null:
+			model.rotation.x = 0.0
+			model.rotation.z = 0.0
+		_pose = Vector3.ZERO
 	if menu.visible:                     # choosing a character: stand still, face the camera
 		var to_cam: Vector3 = arm.get_node("Camera").global_position - global_position
 		if vehicle == null:
@@ -435,20 +468,48 @@ func _physics_process(delta: float) -> void:
 	var speed := 0.0
 	if busy <= 0.0 and stance != Stance.LIE:
 		match stance:
-			Stance.STAND: speed = 0.0 if blocking else ((style.run_speed as float) if Input.is_action_pressed("run") and not aiming else (WALK_SPEED if aiming else (style.walk_speed as float)))
+			# running tops out at the motion capture's own top speed (faster would slide the feet)
+			Stance.STAND: speed = 0.0 if blocking else (minf(style.run_speed as float, MMRig.TOP_SPEED) if Input.is_action_pressed("run") and not aiming else (WALK_SPEED if aiming else (style.walk_speed as float)))
 			Stance.CROUCH: speed = CROUCH_SPEED
 			Stance.PRONE: speed = 0.0 if aiming else CRAWL_SPEED
 	var target := dir * speed
 	if dive > 0.0:      # sliding forward on the belly, losing speed
 		target = dive_dir * RUN_SPEED * (dive / DIVE_TIME)
 		dir = Vector3.ZERO
-	velocity.x = move_toward(velocity.x, target.x, ACCEL * delta)
-	velocity.z = move_toward(velocity.z, target.z, ACCEL * delta)
+	_mm_wanted = target
+	# momentum (scripts/run_inertia.gd): the velocity and the facing each follow a critically damped spring
+	var nimble := dive > 0.0 or stance != Stance.STAND
+	var st := RunInertia.step(Vector2(velocity.x, velocity.z), _accel, Vector2(target.x, target.z), on_floor, nimble, delta)
+	velocity.x = st[0].x
+	velocity.z = st[0].y
+	_accel = st[1]
+	var hspeed := st[0].length()
+	_look_goal = NAN
 	if aiming or (busy > 0.0 and busy_anim.ends_with("Shoot")):
 		var fwd := -pivot.global_transform.basis.z
 		model.rotation.y = lerp_angle(model.rotation.y, atan2(fwd.x, fwd.z) + guns.turn(), 14.0 * delta)   # long guns: a bladed stance
-	elif dir != Vector3.ZERO and speed > 0.0:
-		model.rotation.y = lerp_angle(model.rotation.y, atan2(dir.x, dir.z), TURN_SPEED * delta)
+		_turn_vel = 0.0
+	elif dive <= 0.0 and ((dir != Vector3.ZERO and speed > 0.0) or (not nimble and busy <= 0.0 and hspeed > 1.0)):
+		# toward the keys; with none held, where it is still sliding. The head looks there first.
+		var goal := atan2(dir.x, dir.z) if dir != Vector3.ZERO and speed > 0.0 else atan2(st[0].x, st[0].y)
+		var f := RunInertia.face(model.rotation.y, _turn_vel, goal, hspeed, delta)
+		model.rotation.y = f.x
+		_turn_vel = f.y
+		_look_goal = goal
+	else:
+		_turn_vel = 0.0
+	# running: the motion-captured body turns by itself (pivots, curves), so face as it does. While it
+	# fades out into a walk, the body turns on its own and the capture follows it.
+	# Running follows the capture only while it turns toward where the keys point (a quick pivot);
+	# a stretch of capture that curves the other way is not followed.
+	var running_gait := Input.is_action_pressed("run") or hspeed > 2.2
+	var toward_keys := Vector2(_mm_wanted.x, _mm_wanted.z).length() > 0.1
+	var keys_yaw := atan2(_mm_wanted.x, _mm_wanted.z)
+	var ghost_closer: bool = not toward_keys or absf(angle_difference(mm.facing(), keys_yaw)) <= absf(angle_difference(model.rotation.y, keys_yaw)) + 0.03
+	if mm.weight > 0.0 and running_gait and ghost_closer:
+		model.rotation.y = lerp_angle(model.rotation.y, mm.facing(), mm.weight)
+	elif mm.weight > 0.0:
+		mm.follow_facing(model.rotation.y)
 	# aiming: the camera comes in over the right shoulder and zooms, the upper body follows the sights
 	aim_blend = move_toward(aim_blend, 1.0 if aiming else 0.0, 5.0 * delta)
 	var ease_aim := smoothstep(0.0, 1.0, aim_blend)
@@ -463,6 +524,19 @@ func _physics_process(delta: float) -> void:
 
 	_fall_speed = -velocity.y
 	_move_with_steps(delta)
+	if is_on_wall():
+		_accel = Vector2.ZERO                    # stopped by a wall: the spring must not wind up against it
+	# the body answers the acceleration: spine forward setting off and back braking, banked into curves,
+	# head level and looking where it is about to go (bones in _run_pose, after the animation)
+	var free := is_on_floor() and stance == Stance.STAND and not aiming and not blocking and busy <= 0.0
+	var pose := RunInertia.lean(_accel, model.rotation.y, Vector2(velocity.x, velocity.z).length()) if free else Vector3.ZERO
+	var look := RunInertia.look(model.rotation.y, _look_goal) if free and not is_nan(_look_goal) else 0.0
+	var k := minf(1.0, 12.0 * delta)
+	var made_up: float = 1.0 - mm.weight          # the motion capture leans and looks by itself
+	_pose = _pose.lerp(pose * made_up, k)
+	_look = lerpf(_look, look * made_up, k)
+	model.rotation.z = _pose.y
+	model.rotation.x = _pose.z
 	if is_on_floor() and not was_on_floor and _fall_speed > SAFE_FALL:
 		hurt((_fall_speed - SAFE_FALL) * 9.0, global_position + Vector3.DOWN, false, false)   # at zero: down next tick
 	if _check_cars(delta):
@@ -480,10 +554,10 @@ func _physics_process(delta: float) -> void:
 	_update_collision(delta)
 	_update_hud()
 	_queued.clear()
-	var st := "%s %s aim=%s items=%d" % [Stance.keys()[stance], current_anim, aiming, items]
-	if st != _last_state:
-		_last_state = st
-		_log("state " + st)
+	var state_text := "%s %s aim=%s items=%d" % [Stance.keys()[stance], current_anim, aiming, items]
+	if state_text != _last_state:
+		_last_state = state_text
+		_log("state " + state_text)
 
 
 func _handle_actions(on_floor: bool, dir: Vector3) -> void:
@@ -529,8 +603,9 @@ func _update_animation(dir: Vector3, speed: float) -> void:
 	if busy > 0.0:
 		return
 	gun.visible = aiming
-	var moving := dir != Vector3.ZERO and speed > 0.0
 	var hspeed := Vector2(velocity.x, velocity.z).length()
+	# still carried along by a run after the keys are let go, or braking to turn back: the legs keep going
+	var moving := (dir != Vector3.ZERO and speed > 0.0) or (stance == Stance.STAND and not blocking and hspeed > 0.9)
 	if not is_on_floor():
 		if velocity.y < 2.0 or current_anim != "Jump_Start":
 			_play("Jump", 0.2)
@@ -543,7 +618,7 @@ func _update_animation(dir: Vector3, speed: float) -> void:
 			elif aiming: _play("Aim_Walk" if moving else "Pistol_Idle", 0.15)
 			elif emote != "" and not moving: _play(emote, 0.2)
 			elif not moving: _play(_idle_clip(), 0.5)
-			elif speed > (style.walk_speed as float) + 0.5: _play("Sprint", 0.2)
+			elif hspeed > (style.walk_speed as float) + (0.3 if current_anim == "Sprint" else 0.6): _play("Sprint", 0.2)   # by real speed: first steps walk, the end of a stop walks
 			else: _play(style.walk, 0.25)
 		Stance.CROUCH:
 			if aiming: _play("Crouch_Aim_Fwd" if moving else "Crouch_Aim", 0.15)
@@ -581,9 +656,9 @@ func _punch() -> void:
 	var clip: String = PUNCHES[combo % PUNCHES.size()]
 	combo += 1
 	since_attack = 0.0
-	_one_shot(clip, 0.08)
-	anim.speed_scale = 1.0
-	var length := anim.get_animation(clip).length
+	_one_shot(clip, 0.06)
+	anim.speed_scale = PUNCH_SPEED
+	var length := anim.get_animation(clip).length / PUNCH_SPEED   # real seconds the strike takes
 	combo_window = length + 0.6   # press again within this time to continue the combo
 	busy = length * 0.74          # the next strike may start before this one fully recovers
 	await get_tree().create_timer(length * 0.42).timeout
@@ -595,7 +670,7 @@ func _punch() -> void:
 	for n in get_tree().get_nodes_in_group("npc"):
 		var to_n: Vector3 = n.global_position - global_position
 		if to_n.length() < 1.5 and fwd.dot(to_n.normalized()) > 0.35:
-			n.hit(global_position, 1.0)
+			n.hit(global_position, 1.0, clip.trim_prefix("Punch_").to_lower(), fwd)   # each punch lands its own way (npc.gd PUNCH_REACT)
 
 
 func _walk_to(spot: Vector3, face_yaw: float) -> void:
@@ -1157,7 +1232,7 @@ func _build_gun() -> void:
 		attach.bone_name = "hand_r"
 		skeleton.add_child(attach)
 		attach.add_child(gun)
-		gun.transform = Transform3D(Basis.from_euler(Vector3(-PI / 2, 0, 0)) * Basis(Vector3.BACK, PI), GUN_AT)   # barrel along the fingers, grip into the palm
+		gun.transform = Transform3D(Basis.from_euler(Vector3(-PI / 2, 0, 0)) * GUN_TURN, GUN_AT)   # barrel along the fingers, grip into the palm
 		gun.scale = Vector3.ONE * (w.size as float)
 	gun.visible = false
 	guns.fit(gun, skeleton)
@@ -1259,7 +1334,8 @@ func _update_crosshair() -> void:
 	q.exclude = [get_rid()]
 	var hit := space.intersect_ray(q)
 	var end: Vector3 = hit.position if hit else to
-	var q2 := PhysicsRayQueryParameters3D.create(from, end + (to - from).normalized() * 1.0, 8)
+	_aim_point = end
+	var q2 :=PhysicsRayQueryParameters3D.create(from, end + (to - from).normalized() * 1.0, 8)
 	q2.collide_with_areas = true
 	q2.collide_with_bodies = false
 	var person := not HitZones.find(get_tree(), from, (to - from).normalized(), from.distance_to(end)).is_empty()
@@ -1281,6 +1357,42 @@ func _update_crosshair() -> void:
 	(crosshair.get_child(4) as ColorRect).color = col
 
 
+func _run_pose() -> void:
+	## Running weight on top of the clip: the spine bends forward setting off and back braking, and
+	## the head stays level (against the spine bend and the whole-body bank) and turns to look where
+	## the body is about to go. Angles come from _physics_process (_pose, _look).
+	if absf(_pose.x) + absf(_pose.y) + absf(_pose.z) + absf(_look) < 0.002:
+		return
+	if aim_blend > 0.01 or stance != Stance.STAND or vehicle != null or scripted or bailing:
+		return
+	var yaw := model.rotation.y
+	var to_sk := skeleton.global_transform.basis.orthonormalized().inverse()     # world directions -> skeleton space
+	var left := to_sk * Vector3(cos(yaw), 0.0, -sin(yaw))                          # + angle about it bends forward
+	var ahead := to_sk * Vector3(sin(yaw), 0.0, cos(yaw))                          # + angle about it tips to the right
+	var up := to_sk * Vector3.UP                                                   # + angle about it turns to the left
+	_bend_bone("spine_01", left, _pose.x * 0.3)
+	_bend_bone("spine_02", left, _pose.x * 0.35)
+	_bend_bone("spine_03", left, _pose.x * 0.35)
+	var level := -(_pose.x + _pose.z) * 0.8      # undo most of the forward / back tilt at the head
+	var unbank := -_pose.y * 0.8                 # and most of the bank
+	_bend_bone("neck_01", left, level * 0.4)
+	_bend_bone("neck_01", ahead, unbank * 0.4)
+	_bend_bone("neck_01", up, _look * 0.4)
+	_bend_bone("Head", left, level * 0.6)
+	_bend_bone("Head", ahead, unbank * 0.6)
+	_bend_bone("Head", up, _look * 0.6)
+
+
+func _bend_bone(bone_name: String, axis: Vector3, angle: float) -> void:
+	## Turns a bone (and so everything it carries) by `angle` about `axis`, both in skeleton space.
+	if absf(angle) < 0.0001:
+		return
+	var b := skeleton.find_bone(bone_name)
+	var pg := skeleton.get_bone_global_pose(skeleton.get_bone_parent(b)).basis.orthonormalized()
+	var g := skeleton.get_bone_global_pose(b).basis.orthonormalized()
+	skeleton.set_bone_pose_rotation(b, (pg.inverse() * (Basis(axis.normalized(), angle) * g)).get_rotation_quaternion())
+
+
 func _aim_spine() -> void:
 	## bend the upper body so the gun follows the camera up and down
 	if aim_blend <= 0.01 or stance == Stance.PRONE or stance == Stance.LIE or vehicle != null or scripted:
@@ -1292,6 +1404,36 @@ func _aim_spine() -> void:
 		var pg := skeleton.get_bone_global_pose(parent).basis.orthonormalized()
 		var g := skeleton.get_bone_global_pose(b).basis.orthonormalized()
 		skeleton.set_bone_pose_rotation(b, (pg.inverse() * (Basis(Vector3.RIGHT, pitch * 0.5) * g)).get_rotation_quaternion())
+
+
+func _true_pistol() -> void:
+	## The pistol stays in the animated right hand, and the clips hold it with the muzzle tipped well
+	## above the line of sight. Turn the whole arm about the shoulder so the barrel points at the
+	## crosshair; the left hand (its IK target is on the gun) comes along.
+	if gun == null or not gun.visible or guns.current().has("pocket") or stance == Stance.LIE or vehicle != null or scripted:
+		return
+	var weight := 1.0 if busy > 0.0 and busy_anim.ends_with("Shoot") else aim_blend
+	if weight <= 0.01:
+		return
+	var cam: Camera3D = arm.get_node("Camera")
+	var target := _aim_point if crosshair.visible else cam.global_position - cam.global_transform.basis.z * 30.0
+	var to_skel := skeleton.global_transform.affine_inverse()
+	var local_target := to_skel * target
+	var hand := skeleton.find_bone("hand_r")
+	var upper := skeleton.find_bone("upperarm_r")
+	var parent_basis := skeleton.get_bone_global_pose(skeleton.get_bone_parent(upper)).basis.orthonormalized()
+	var in_hand := Basis.from_euler(Vector3(-PI / 2, 0, 0)) * GUN_TURN
+	for i in 2:                                  # turning the arm moves the gun a little: settle it twice
+		var h := skeleton.get_bone_global_pose(hand)
+		var barrel := (h.basis.orthonormalized() * in_hand * Vector3.BACK).normalized()
+		var want := (local_target - h * GUN_AT).normalized()
+		var axis := barrel.cross(want)
+		if axis.length() < 0.0001:
+			return
+		var angle := minf(barrel.angle_to(want), PISTOL_TRUE_MAX) * weight
+		var g := skeleton.get_bone_global_pose(upper).basis.orthonormalized()
+		var turned := Basis(axis.normalized(), angle) * g
+		skeleton.set_bone_pose_rotation(upper, (parent_basis.inverse() * turned).get_rotation_quaternion())
 
 
 func _hold_gun() -> void:
@@ -1359,7 +1501,10 @@ func _move_with_steps(delta: float) -> void:
 func _after_animation() -> void:
 	## Runs after the animation each frame: the upper body follows the sights, the gun sits in the
 	## hand, and the hands rest on the body, never inside it.
+	mm.apply_pose()                     # walking and running: the motion-captured pose (scripts/mm_driver.gd)
+	_run_pose()
 	_aim_spine()
+	_true_pistol()
 	_hold_gun()
 	if vehicle == null and stance != Stance.PRONE and stance != Stance.LIE and not bailing and not current_anim.begins_with("Car_") and not current_anim.begins_with("Lie_") and current_anim != "Death01":
 		body_fix.apply()                                # hands rest on the body, never inside it

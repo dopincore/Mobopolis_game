@@ -28,7 +28,6 @@ var _safe := Vector3.INF
 var _check := 0.0
 var _note_time := 0.0
 var _note := ""
-const Npc := preload("res://scripts/npc.gd")
 const NPC_COUNT := 10              # bystanders kept around you
 const MAP_BOUNDS := Rect2(-4500, -3935, 9000, 9000)    # the world the map picture covers (x, z)
 var npcs: Array = []

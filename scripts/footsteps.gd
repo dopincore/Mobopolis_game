@@ -32,9 +32,10 @@ const GAP := 0.1              # s between two steps at the least (the fastest sp
                               # a clip changes abruptly both feet may settle at once, and that is one sound
 const TAKES := 4
 const HARD := ["asphalt", "concrete", "wood", "metal"]
-## level of each surface (dB): soft ground is quieter than a timber deck
-const LEVEL := { "concrete": -13.0, "asphalt": -13.0, "wood": -11.0, "metal": -12.0, "grass": -14.0,
-	"dirt": -13.0, "gravel": -11.0, "sand": -14.0, "snow": -12.0, "water": -10.0, "wade": -9.0 }
+## level of each surface (dB): soft ground is quieter than a timber deck; all of it well under the street,
+## something heard rather than listened to
+const LEVEL := { "concrete": -23.0, "asphalt": -23.0, "wood": -21.0, "metal": -22.0, "grass": -24.0,
+	"dirt": -23.0, "gravel": -21.0, "sand": -24.0, "snow": -22.0, "water": -20.0, "wade": -19.0 }
 
 static var _streams := {}     # surface -> AudioStreamRandomizer, shared by everyone with feet
 
@@ -98,7 +99,7 @@ func land(fall_speed: float) -> void:
 		return
 	var hard := clampf((fall_speed - 2.0) / 6.0, 0.0, 1.0)
 	var at := _body.global_position
-	_step(at, gait_db + 2.0 + 5.0 * hard, 0.92 - 0.08 * hard)
+	_step(at, gait_db + 1.0 + 3.0 * hard, 0.92 - 0.08 * hard)
 	for f: Dictionary in _feet:
 		f.armed = false
 		f.prev = INF
@@ -149,7 +150,7 @@ func _play(sound: String, at: Vector3, db: float, pitch: float) -> void:
 	if not _voices.has(sound):
 		var p := AudioStreamPlayer3D.new()
 		p.stream = _stream(sound)
-		p.unit_size = 5.0             # the camera rides 3-7 m behind: about as loud as the street around
+		p.unit_size = 3.0             # the camera rides 3-7 m behind: the steps fall away quickly with distance
 		p.max_distance = 40.0
 		p.max_polyphony = 3           # a step still ringing is not cut off by the next
 		add_child(p)
